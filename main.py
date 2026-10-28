@@ -1147,6 +1147,56 @@ def list_crawls():
         })
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
+        
+import asyncio
+from playwright.async_api import async_playwright
+
+#
+# Render endpoint for opening a page
+#
+
+@app.route('/api/render', methods=['POST'])
+def render_page():
+    data = request.get_json() or {}
+    url = data.get('url')
+
+    if not url:
+        return jsonify({'success': False, 'error': 'URL is required'}), 400
+
+    async def _render():
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu']
+            )
+            # Create isolated page context
+            page = await browser.new_page(
+                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                viewport={'width': 1280, 'height': 800}
+            )
+
+            # Block heavy assets (images, fonts, css) to make rendering 3-5x faster
+            await page.route('**/*', lambda route: (
+                route.abort() 
+                if route.request.resource_type in ['image', 'media', 'font', 'stylesheet'] 
+                else route.continue_()
+            ))
+
+            # Navigate and let client-side JS hydrate
+            await page.goto(url, wait_until='domcontentloaded', timeout=15000)
+            await page.wait_for_timeout(1000)
+
+            html = await page.content()
+            await browser.close()
+            return html
+
+    try:
+        html = asyncio.run(_render())
+        return jsonify({'success': True, 'html': html})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+    
+#####
 
 @app.route('/api/crawls/<int:crawl_id>')
 @login_required
