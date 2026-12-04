@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import threading
 import time
-from queue import Queue, Empty
+from queue import Queue
 
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from urllib.parse import urlparse
@@ -37,19 +37,6 @@ MOLI_BINARY_CANDIDATES = (
     '/usr/bin/moli',
     os.path.expanduser('~/.local/bin/moli'),
 )
-
-# "INFO protocol server listening addr=127.0.0.1:34475"
-_MOLI_LISTEN_RE = re.compile(r'listening addr=(?P<host>[\d.]+|\[[^\]]+\]):(?P<port>\d+)')
-
-
-def moli_listen_url(line):
-    """Extract the CDP URL from a ``moli serve`` log line, or None."""
-    match = _MOLI_LISTEN_RE.search(line or '')
-    if not match:
-        return None
-    host = match.group('host').strip('[]')
-    return f'http://{host}:{match.group("port")}'
-
 
 def terminate_process(proc, timeout=10):
     """Stop a subprocess politely, then forcefully."""
@@ -94,6 +81,7 @@ class MoliServer:
                  resources=None):
         self.binary = binary
         self.host = host
+        # 0 means "pick a free port at start time", not Moli's --port 0.
         self.port = port
         self.ca_cert = ca_cert
         self.extra_args = list(extra_args or [])
@@ -103,6 +91,9 @@ class MoliServer:
         self.process = None
         self.cdp_url = None
         self._lines = Queue()
+        # Rolling buffer of raw output, used in error messages when Moli fails
+        # to start (its logs explain why: missing lib, bad flag, TLS, etc.).
+        self._last_lines = []
 
     def _command(self):
         cmd = [self.binary, 'serve', '--host', self.host, '--port', str(self.port)]
@@ -153,33 +144,90 @@ class MoliServer:
         cmd += self.extra_args
         return cmd
 
+    @staticmethod
+    def _free_port():
+        """Ask the OS for a currently unused loopback port.
+
+        Moli supports ``--port 0``, but then only its log line names the chosen
+        port, and when that line goes missing the process is unusable. Picking a
+        free port up front keeps the endpoint known and probeable.
+        """
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(('127.0.0.1', 0))
+            return sock.getsockname()[1]
+
     def start(self, timeout=30):
+        # Resolve the port before building the command: probing needs to know it.
+        if not self.port:
+            self.port = self._free_port()
+
         cmd = self._command()
         print(f"Starting Moli: {' '.join(cmd)}")
+        # Capture both streams: Moli logs its listen address to stderr on a
+        # terminal but to stdout when it detects a non-tty (a container), so
+        # discarding stdout lost the only signal. Lines are still drained for
+        # diagnostics; readiness is decided by probing the port below.
         self.process = subprocess.Popen(
             cmd,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
         )
-        threading.Thread(target=self._drain_stderr, daemon=True).start()
+        threading.Thread(target=self._drain_stream, args=(self.process.stderr,), daemon=True).start()
+        threading.Thread(target=self._drain_stream, args=(self.process.stdout,), daemon=True).start()
 
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
-                raise RuntimeError(f'moli serve exited with code {self.process.returncode}')
-            try:
-                line = self._lines.get(timeout=0.2)
-            except Empty:
-                continue
-            cdp_url = moli_listen_url(line)
+                raise RuntimeError(
+                    f'moli serve exited with code {self.process.returncode}: {self._recent_output()}'
+                )
+            # The listen line only names the port; probing proves the CDP
+            # endpoint actually answers, which is what we need.
+            cdp_url = self._probe_cdp()
             if cdp_url:
                 self.cdp_url = cdp_url
                 print(f'Moli CDP ready at {self.cdp_url}')
                 return self.cdp_url
+            time.sleep(0.15)
         self.stop()
-        raise RuntimeError(f'moli serve did not report a listening port within {timeout}s')
+        raise RuntimeError(
+            f'moli serve did not become reachable within {timeout}s on port {self.port}: '
+            f'{self._recent_output()}'
+        )
+
+    def _recent_output(self, limit=6):
+        """Last few output lines, for the error message."""
+        lines = list(self._last_lines)[-limit:]
+        return ' | '.join(line.strip() for line in lines if line.strip()) or '(no output)'
+
+    def _probe_cdp(self):
+        """Return the CDP URL when the endpoint answers, else None."""
+        import urllib.request
+
+        try:
+            with urllib.request.urlopen(
+                f'http://{self.host}:{self.port}/json/version', timeout=1
+            ) as resp:
+                if resp.status == 200:
+                    return f'http://{self.host}:{self.port}'
+        except Exception:
+            return None
+        return None
+
+    def _drain_stream(self, stream):
+        try:
+            for line in stream:
+                self._last_lines.append(line)
+                del self._last_lines[:-50]
+                self._lines.put(line)
+                if os.environ.get('MOLI_LOG') == '1':
+                    print(f'[moli] {line.rstrip()}')
+        except Exception:
+            pass
 
     def _drain_stderr(self):
         try:

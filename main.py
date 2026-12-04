@@ -1158,7 +1158,6 @@ from playwright.async_api import async_playwright
 from src.core.js_renderer import (
     find_moli_binary,
     MoliServer,
-    moli_listen_url,
     terminate_process,
 )
 
@@ -1172,24 +1171,35 @@ def _moli_available():
 
 
 def _moli_serve_command(resources):
-    """`moli serve` argv for a one-shot render, without starting it."""
-    server = MoliServer(find_moli_binary(), port=0, resources=resources)
-    return server._command()
+    """`moli serve` argv for a one-shot render, without starting it.
+
+    Returns ``(argv, port)``. The port is chosen here rather than with
+    ``--port 0`` so readiness can be probed: Moli's listen line goes to stderr
+    on a tty but to stdout in a container, so relying on it is fragile.
+    """
+    port = MoliServer._free_port()
+    server = MoliServer(find_moli_binary(), port=port, resources=resources)
+    return server._command(), port
 
 
-async def _wait_for_moli(proc):
-    """Read moli's stderr until it reports its listening address."""
+async def _wait_for_moli(proc, port):
+    """Wait until Moli's CDP endpoint answers on ``port``."""
     deadline = time.monotonic() + 30
+    url = f'http://127.0.0.1:{port}'
     while time.monotonic() < deadline:
-        line = await asyncio.wait_for(proc.stderr.readline(), timeout=0.5)
-        if not line:
-            if proc.returncode is not None:
-                raise RuntimeError(f'moli serve exited with {proc.returncode}')
-            continue
-        url = moli_listen_url(line.decode(errors='replace'))
-        if url:
+        if proc.returncode is not None:
+            raise RuntimeError(f'moli serve exited with {proc.returncode}')
+        try:
+            reader, writer = await asyncio.open_connection('127.0.0.1', port)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
             return url
-    raise RuntimeError('moli serve did not report a listening port')
+        except Exception:
+            await asyncio.sleep(0.15)
+    raise RuntimeError('moli serve did not become reachable')
 
 
 def _terminate(proc):
@@ -1229,13 +1239,15 @@ def render_page():
             if _moli_available():
                 # One Moli process per request: /api/render is stateless and
                 # request-scoped, so it must not leak a long-lived browser.
-                cmd = _moli_serve_command(resources='all' if profile == 'page' else 'none')
+                cmd, moli_port = _moli_serve_command(
+                    resources='all' if profile == 'page' else 'none'
+                )
                 proc = await asyncio.create_subprocess_exec(
                     *cmd, stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                 )
                 try:
-                    cdp_url = await _wait_for_moli(proc)
+                    cdp_url = await _wait_for_moli(proc, moli_port)
                     browser = await p.chromium.connect_over_cdp(cdp_url)
                     try:
                         return await _render_html(browser, url, profile)
