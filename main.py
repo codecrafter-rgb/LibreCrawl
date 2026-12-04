@@ -2132,12 +2132,12 @@ def main():
 
     # Run Flask server with Waitress (production-grade WSGI server)
     from waitress import serve
-    # PORT keeps local runs from fighting the container on 5000 and lets
-    # Railway-style hosts inject their own port.
-    port = int(os.environ.get('PORT', '5000'))
-    print(f"Starting LibreCrawl on http://localhost:{port}")
+    print("Starting LibreCrawl on http://localhost:5000")
     print("Using Waitress WSGI server with multi-threading support")
-    serve(app, host='0.0.0.0', port=port, threads=8)
+    # Bind 5000 explicitly. Do not honour a platform-injected PORT here: the
+    # image EXPOSEs 5000 and callers (BoostSEO's LIBRECRAWL_URL) address 5000,
+    # so binding anything else makes every request fail with "fetch failed".
+    serve(app, host='0.0.0.0', port=5000, threads=8)
 
 if __name__ == '__main__':
     main()
