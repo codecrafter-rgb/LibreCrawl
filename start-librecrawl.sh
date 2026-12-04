@@ -77,8 +77,9 @@ else
             exit 1
         fi
 
-        echo "Installing Playwright browsers..."
-        playwright install chromium
+        echo "Installing the Moli browser (default JavaScript engine)..."
+        curl --proto '=https' --tlsv1.2 -fsSL \
+            https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh | sh
     fi
 
     # Run LibreCrawl with Python in local mode

@@ -1,13 +1,203 @@
-"""JavaScript rendering handler using Playwright"""
+"""JavaScript rendering handler.
+
+Two engines are supported:
+
+  * ``moli``     - the bundled Moli headless browser (``js_browser = 'moli'``,
+                   the default). Moli runs as a sidecar process
+                   (``moli serve``) and we attach to it over CDP, so no
+                   Chromium install is needed.
+  * ``chromium`` / ``firefox`` / ``webkit`` - Playwright's own browsers. These
+                   must be selected explicitly. If Moli is configured but
+                   cannot start, the crawl fails rather than silently switching
+                   engines, unless ``LIBRECRAWL_JS_FALLBACK_CHROMIUM=1`` is set.
+
+Both paths expose the same ``render_page`` contract
+``(html, status_code, error, final_url, timing)`` so the crawler does not need
+to know which engine produced a page.
+"""
 import asyncio
+import os
+import re
+import shutil
+import subprocess
 import threading
 import time
+from queue import Queue, Empty
+
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from urllib.parse import urlparse
 
+# Moli ships one binary for every protocol (CDP / WebDriver / WebDriver BiDi).
+MOLI_BROWSER = 'moli'
+
+# Where the bundled binary lives. Dockerfile installs it to /usr/local/bin;
+# the installer used in local dev puts it in ~/.local/bin.
+MOLI_BINARY_CANDIDATES = (
+    '/usr/local/bin/moli',
+    '/usr/bin/moli',
+    os.path.expanduser('~/.local/bin/moli'),
+)
+
+# "INFO protocol server listening addr=127.0.0.1:34475"
+_MOLI_LISTEN_RE = re.compile(r'listening addr=(?P<host>[\d.]+|\[[^\]]+\]):(?P<port>\d+)')
+
+
+def moli_listen_url(line):
+    """Extract the CDP URL from a ``moli serve`` log line, or None."""
+    match = _MOLI_LISTEN_RE.search(line or '')
+    if not match:
+        return None
+    host = match.group('host').strip('[]')
+    return f'http://{host}:{match.group("port")}'
+
+
+def terminate_process(proc, timeout=10):
+    """Stop a subprocess politely, then forcefully."""
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def find_moli_binary():
+    """Return the path to the Moli binary, or None when it is not installed."""
+    explicit = os.environ.get('MOLI_BIN')
+    if explicit:
+        return explicit if os.path.isfile(explicit) and os.access(explicit, os.X_OK) else None
+    on_path = shutil.which('moli')
+    if on_path:
+        return on_path
+    for candidate in MOLI_BINARY_CANDIDATES:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+class MoliServer:
+    """Owns one ``moli serve`` process and the CDP endpoint it exposes.
+
+    One process per crawl (i.e. per ``JavaScriptRenderer``) is deliberate:
+    Moli keeps cookies and storage per browser context, but sharing a single
+    process across tenants would still couple their lifetimes. A per-crawl
+    sidecar with an ephemeral port gives each crawl its own browser.
+    """
+
+    def __init__(self, binary, host='127.0.0.1', port=0, ca_cert=None, extra_args=None,
+                 resources=None):
+        self.binary = binary
+        self.host = host
+        self.port = port
+        self.ca_cert = ca_cert
+        self.extra_args = list(extra_args or [])
+        # None = use the MOLI_RESOURCES env default; otherwise 'all' | 'none' |
+        # 'image' | raw flags. Lets one-shot callers pick a profile per request.
+        self.resources = resources
+        self.process = None
+        self.cdp_url = None
+        self._lines = Queue()
+
+    def _command(self):
+        cmd = [self.binary, 'serve', '--host', self.host, '--port', str(self.port)]
+
+        # Resource policy.
+        #
+        # Moli is DOM-first: HTML is always parsed, CSS is always loaded (the
+        # cascade is what makes computed styles and hidden-content detection
+        # correct), but images/fonts/media are opt-in. Chromium loads every
+        # resource family, so --resource is the setting that makes a Moli crawl
+        # equivalent to the Playwright crawl it replaced. Audits then see
+        # lazy-ish image swaps, CSS background images, icon fonts and media
+        # elements the same way Chrome does.
+        #
+        # Measured cost vs a DOM-only Moli: ~1.5s -> ~2.1s median page time and
+        # ~124MiB -> ~175MiB peak RSS on a 7-page sample. The worst case seen
+        # was one asset-heavy page at 5.6s instead of 1.5s, so MOLI_RESOURCES
+        # exists to trade fidelity back for speed on constrained hosts:
+        #   all (default) | none | image | any moli flags, e.g. "--image --font"
+        resources = (self.resources if self.resources is not None
+                     else os.environ.get('MOLI_RESOURCES', 'all')).strip()
+        if resources and resources.lower() not in ('none', 'off', '0', 'false'):
+            if resources.lower() in ('all', 'resource', 'full'):
+                cmd.append('--resource')
+            else:
+                # Bare family names ("image", "image,font") map to Moli's own
+                # switches; anything already starting with '-' passes through
+                # verbatim so arbitrary Moli flags remain usable.
+                for token in resources.replace(',', ' ').split():
+                    token = token.lower()
+                    cmd.append(token if token.startswith('-') else f'--{token}')
+
+        # Point Moli at a real CA bundle when we know one. Moli verifies TLS
+        # with libcurl rather than the OS/browser trust store, so on slim
+        # images the default can be an empty or stale store.
+        ca_cert = self.ca_cert or os.environ.get('MOLI_CA_CERT')
+        if ca_cert:
+            if os.path.isfile(ca_cert):
+                cmd += ['--ca-cert', ca_cert]
+            else:
+                print(f"Moli: CA bundle {ca_cert} not found, using Moli's default trust store")
+        elif os.path.isfile('/etc/ssl/certs/ca-certificates.crt'):
+            cmd += ['--ca-cert', '/etc/ssl/certs/ca-certificates.crt']
+
+        extra = os.environ.get('MOLI_EXTRA_ARGS', '').strip()
+        if extra:
+            cmd += extra.split()
+        cmd += self.extra_args
+        return cmd
+
+    def start(self, timeout=30):
+        cmd = self._command()
+        print(f"Starting Moli: {' '.join(cmd)}")
+        self.process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        threading.Thread(target=self._drain_stderr, daemon=True).start()
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise RuntimeError(f'moli serve exited with code {self.process.returncode}')
+            try:
+                line = self._lines.get(timeout=0.2)
+            except Empty:
+                continue
+            cdp_url = moli_listen_url(line)
+            if cdp_url:
+                self.cdp_url = cdp_url
+                print(f'Moli CDP ready at {self.cdp_url}')
+                return self.cdp_url
+        self.stop()
+        raise RuntimeError(f'moli serve did not report a listening port within {timeout}s')
+
+    def _drain_stderr(self):
+        try:
+            for line in self.process.stderr:
+                self._lines.put(line)
+                if os.environ.get('MOLI_LOG') == '1':
+                    print(f'[moli] {line.rstrip()}')
+        except Exception:
+            pass
+
+    def stop(self):
+        terminate_process(self.process)
+        self.process = None
+        self.cdp_url = None
+
 
 class JavaScriptRenderer:
-    """Handles JavaScript rendering for dynamic content using Playwright"""
+    """Handles JavaScript rendering for dynamic content"""
 
     def __init__(self, config):
         self.config = config
@@ -15,60 +205,105 @@ class JavaScriptRenderer:
         self.browser = None
         self.page_pool = []
         self.pool_lock = threading.Lock()
+        self.engine = None
+        self.moli_server = None
 
     async def initialize(self):
-        """Initialize Playwright browser and page pool"""
+        """Initialize the browser and page pool"""
         try:
-            print("Starting Playwright browser...")
-            self.playwright = await async_playwright().start()
-
-            # Choose browser based on configuration
-            browser_type = self.config.get('js_browser', 'chromium').lower()
+            browser_type = self.config.get('js_browser', MOLI_BROWSER).lower()
             headless = self.config.get('js_headless', True)
 
-            if browser_type == 'firefox':
-                self.browser = await self.playwright.firefox.launch(headless=headless)
-            elif browser_type == 'webkit':
-                self.browser = await self.playwright.webkit.launch(headless=headless)
-            else:  # Default to chromium
-                args = ['--no-sandbox', '--disable-dev-shm-usage'] if headless else []
-                self.browser = await self.playwright.chromium.launch(headless=headless, args=args)
+            print("Starting Playwright client...")
+            self.playwright = await async_playwright().start()
 
-            # Create page pool
-            max_pages = self.config.get('js_max_concurrent_pages', 3)
-            for i in range(max_pages):
-                context = await self.browser.new_context(
-                    user_agent=self.config.get('js_user_agent', 'LibreCrawl/1.0 (Web Crawler with JavaScript)'),
-                    viewport={
-                        'width': self.config.get('js_viewport_width', 1920),
-                        'height': self.config.get('js_viewport_height', 1080)
-                    }
-                )
-                page = await context.new_page()
-                page.set_default_timeout(self.config.get('js_timeout', 30) * 1000)
-                self.page_pool.append(page)
+            if browser_type == MOLI_BROWSER:
+                try:
+                    await self._initialize_moli()
+                except Exception as e:
+                    # Chromium stays bundled in the image as an escape hatch,
+                    # but it is heavy (hundreds of MiB vs ~90 MiB) and must not
+                    # start on its own: a crawl silently switching engines
+                    # makes results and memory use unpredictable. Opt in with
+                    # LIBRECRAWL_JS_FALLBACK_CHROMIUM=1.
+                    await self._stop_moli()
+                    self.engine = None
+                    if os.environ.get('LIBRECRAWL_JS_FALLBACK_CHROMIUM') != '1':
+                        raise RuntimeError(
+                            f'Moli is the configured JavaScript engine but could not start: {e}. '
+                            'Install the moli binary (bundled in the Docker image) or set '
+                            'LIBRECRAWL_JS_FALLBACK_CHROMIUM=1 to use the bundled Chromium instead.'
+                        )
+                    print(f"Moli unavailable ({e}); LIBRECRAWL_JS_FALLBACK_CHROMIUM=1, using Chromium")
+                    browser_type = 'chromium'
 
-            print(f"JavaScript rendering initialized with {len(self.page_pool)} browser pages")
+            if self.engine != MOLI_BROWSER:
+                if browser_type == 'firefox':
+                    self.browser = await self.playwright.firefox.launch(headless=headless)
+                elif browser_type == 'webkit':
+                    self.browser = await self.playwright.webkit.launch(headless=headless)
+                else:  # Default to chromium
+                    args = ['--no-sandbox', '--disable-dev-shm-usage'] if headless else []
+                    self.browser = await self.playwright.chromium.launch(headless=headless, args=args)
+                self.engine = 'chromium'
+
+            await self._build_page_pool()
+
+            print(f"JavaScript rendering initialized with {len(self.page_pool)} "
+                  f"pages on {self.engine}")
 
         except Exception as e:
             print(f"Failed to initialize JavaScript rendering: {e}")
             await self.cleanup()
             raise
 
+    async def _initialize_moli(self):
+        binary = find_moli_binary()
+        if not binary:
+            raise RuntimeError(
+                'moli binary not found (set MOLI_BIN or install it to /usr/local/bin)'
+            )
+        port = int(os.environ.get('MOLI_PORT', '0') or 0)
+        self.moli_server = MoliServer(binary, port=port)
+        cdp_url = self.moli_server.start()
+        # connect_over_cdp works because Moli serves CDP on the same endpoint.
+        self.browser = await self.playwright.chromium.connect_over_cdp(cdp_url)
+        self.engine = MOLI_BROWSER
+
+    async def _build_page_pool(self):
+        """Create one context+page per concurrent slot.
+
+        Per-page contexts (rather than one shared context) keep cookies and
+        localStorage from leaking between concurrently crawled URLs.
+        """
+        max_pages = self.config.get('js_max_concurrent_pages', 3)
+        user_agent = self.config.get('js_user_agent', 'LibreCrawl/1.0 (Web Crawler with JavaScript)')
+        viewport = {
+            'width': self.config.get('js_viewport_width', 1920),
+            'height': self.config.get('js_viewport_height', 1080),
+        }
+        for _ in range(max_pages):
+            context = await self.browser.new_context(user_agent=user_agent, viewport=viewport)
+            page = await context.new_page()
+            page.set_default_timeout(self.config.get('js_timeout', 30) * 1000)
+            self.page_pool.append(page)
+
     async def cleanup(self):
-        """Clean up Playwright browser and resources"""
+        """Clean up browser and sidecar resources"""
         try:
             if self.page_pool:
                 for page in self.page_pool:
                     try:
                         await page.context.close()
-                    except:
+                    except Exception:
                         pass
                 self.page_pool.clear()
 
             if self.browser:
                 await self.browser.close()
                 self.browser = None
+
+            await self._stop_moli()
 
             if self.playwright:
                 await self.playwright.stop()
@@ -78,6 +313,11 @@ class JavaScriptRenderer:
 
         except Exception as e:
             print(f"Error during JavaScript cleanup: {e}")
+
+    async def _stop_moli(self):
+        if self.moli_server:
+            self.moli_server.stop()
+            self.moli_server = None
 
     async def get_page(self):
         """Get an available page from the pool"""
@@ -92,10 +332,23 @@ class JavaScriptRenderer:
             self.page_pool.append(page)
 
     @staticmethod
-    def _response_ms(response, navigation_ms):
-        """How long the server actually took, from the browser's own timings.
+    def _response_ms(response, navigation_ms, response_event_ms=None):
+        """How long the server actually took to start answering.
 
-        Falls back to the measured navigation time when timing data is missing.
+        This value feeds the 'Slow Response Time' issue (thresholds 1s / 3s),
+        so it must measure the server, not the client or the renderer.
+
+        Chromium fills in ``request.timing`` (responseEnd/responseStart), which
+        is exactly the TTFB we want. Moli reports the timing object but leaves
+        every field at 0 or -1, so trusting it silently fell back to the full
+        navigation time - which includes DNS, TLS, subresource loading and the
+        page's own DOMContentLoaded work. That made fast pages look slow:
+        rust-lang.org scored 6884ms on Moli versus 61ms on Chromium, and
+        MDN 6254ms versus 656ms, producing false 'Slow Response Time' issues.
+
+        The document ``response`` event is measured by the client and is
+        reliable on both engines (Moli 292ms where navigation took 932ms), so
+        it is preferred over the fallback.
         """
         try:
             timing = response.request.timing if response else None
@@ -106,6 +359,8 @@ class JavaScriptRenderer:
                         return float(value)
         except Exception:
             pass
+        if response_event_ms is not None and response_event_ms > 0:
+            return float(response_event_ms)
         return navigation_ms
 
     async def render_page(self, url):
@@ -118,7 +373,9 @@ class JavaScriptRenderer:
             timing carries response_ms (the server's own response, excluding the
             configured render wait) and render_ms (the whole render). Keeping
             them apart matters because js_wait_time is a deliberate sleep, and
-            counting it as response time flags every page as slow.
+            counting it as response time flags every page as slow. It also
+            carries ``content_type`` from the document response, and
+            ``redirects`` - the hops taken to reach the final URL.
         """
         page = None
         empty_timing = {'response_ms': 0.0, 'render_ms': 0.0}
@@ -130,13 +387,49 @@ class JavaScriptRenderer:
             # Navigate to the page
             try:
                 started = time.monotonic()
-                response = await page.goto(
-                    url,
-                    wait_until='domcontentloaded',
-                    timeout=self.config.get('js_timeout', 30) * 1000
-                )
+                # Measure when the main document's response arrives. This is the
+                # TTFB the 'Slow Response Time' issue should use, and it works
+                # on Moli where request.timing is left empty (see _response_ms).
+                # The same listener records the document's content-type and every
+                # redirect hop, so the crawl result can report them instead of
+                # assuming every rendered page is text/html.
+                doc_response = {}
+                redirects = []
+
+                def _on_response(resp):
+                    try:
+                        if resp.request.resource_type != 'document':
+                            return
+                        if 'ms' not in doc_response:
+                            doc_response['ms'] = (time.monotonic() - started) * 1000
+                        headers = resp.headers or {}
+                        doc_response['content_type'] = (
+                            headers.get('content-type') or ''
+                        ).split(';')[0].strip().lower()
+                        # A redirect response is the document request receiving a
+                        # 3xx before the final hop.
+                        if 300 <= resp.status < 400:
+                            redirects.append({
+                                'url': resp.url,
+                                'status_code': resp.status,
+                            })
+                    except Exception:
+                        pass
+
+                page.on('response', _on_response)
+                try:
+                    response = await page.goto(
+                        url,
+                        wait_until='domcontentloaded',
+                        timeout=self.config.get('js_timeout', 30) * 1000
+                    )
+                finally:
+                    try:
+                        page.remove_listener('response', _on_response)
+                    except Exception:
+                        pass
                 navigation_ms = (time.monotonic() - started) * 1000
-                response_ms = self._response_ms(response, navigation_ms)
+                response_ms = self._response_ms(response, navigation_ms, doc_response.get('ms'))
 
                 # Wait for JavaScript to render
                 await asyncio.sleep(self.config.get('js_wait_time', 3))
@@ -147,7 +440,9 @@ class JavaScriptRenderer:
                 render_ms = (time.monotonic() - started) * 1000
 
                 return html_content, status_code, None, page.url, {
-                    'response_ms': response_ms, 'render_ms': render_ms}
+                    'response_ms': response_ms, 'render_ms': render_ms,
+                    'content_type': doc_response.get('content_type') or '',
+                    'redirects': redirects}
 
             except PlaywrightTimeoutError:
                 return None, 0, "JavaScript rendering timeout", None, empty_timing

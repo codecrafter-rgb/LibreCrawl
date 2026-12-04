@@ -1,12 +1,25 @@
 # Use Python 3.11 slim image as base
 FROM python:3.11-slim
 
+# Moli version bundled into the image. Bump deliberately: it is the browser
+# that renders every JavaScript-crawled page, so a version change should be
+# re-validated with tests/js_engine_compare.py.
+ARG MOLI_VERSION=1.1.30
+ARG TARGETARCH=amd64
+
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies required for Playwright and Chrome
+# Install system dependencies.
+#
+# Two groups here:
+#   * Playwright/Chromium libraries — Chromium is bundled as a manual escape
+#     hatch and is never started by default (see js_renderer.py).
+#   * libcurl/libfontconfig/libfreetype/libpng/libexpat/libuuid — runtime
+#     shared-library dependencies of the Moli binary itself.
 RUN apt-get update && apt-get install -y \
     wget \
+    curl \
     gnupg \
     ca-certificates \
     fonts-liberation \
@@ -27,6 +40,13 @@ RUN apt-get update && apt-get install -y \
     libxfixes3 \
     libxkbcommon0 \
     libxrandr2 \
+    libfontconfig1 \
+    libfreetype6 \
+    libpng16-16 \
+    libexpat1 \
+    libuuid1 \
+    zlib1g \
+    libstdc++6 \
     xdg-utils \
     && rm -rf /var/lib/apt/lists/*
 
@@ -38,6 +58,28 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Install Playwright system dependencies for all browsers (requires root)
 RUN playwright install-deps
+
+# ---------------------------------------------------------------------------
+# Bundle Moli.
+#
+# Moli is a single static-ish Rust binary that serves CDP, so it replaces the
+# Chromium download as the default JS engine. It is pinned by MOLI_VERSION and
+# verified with --version so a bad download fails the build instead of
+# producing an image that silently falls back to Chromium at runtime.
+# ---------------------------------------------------------------------------
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) moli_arch=x86_64-unknown-linux-gnu ;; \
+      arm64) moli_arch=aarch64-unknown-linux-gnu ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    moli_url="https://github.com/lexmount/moli/releases/download/v${MOLI_VERSION}/moli-${moli_arch}.tar.gz"; \
+    curl --proto '=https' --tlsv1.2 -fsSL "$moli_url" -o /tmp/moli.tar.gz; \
+    mkdir -p /tmp/moli; \
+    tar -xzf /tmp/moli.tar.gz -C /tmp/moli --strip-components=1; \
+    install -m 0755 /tmp/moli/moli /usr/local/bin/moli; \
+    rm -rf /tmp/moli /tmp/moli.tar.gz; \
+    moli --version
 
 # Create a non-root user to run the application
 RUN groupadd -r librecrawl && useradd -r -g librecrawl -u 1000 librecrawl \
@@ -55,8 +97,11 @@ RUN chown -R librecrawl:librecrawl /app
 # Switch to non-root user
 USER librecrawl
 
-# Install all Playwright browsers as non-root user (installs to /home/librecrawl/.cache/ms-playwright)
-RUN playwright install
+# Chromium is still installed as a manual escape hatch (set
+# LIBRECRAWL_JS_FALLBACK_CHROMIUM=1), but it is never launched automatically:
+# Moli is the default engine and a silent engine swap would make crawl results
+# and memory use unpredictable.
+RUN playwright install chromium
 
 # Expose Flask port
 EXPOSE 5000
@@ -64,6 +109,9 @@ EXPOSE 5000
 # Set environment variables
 ENV FLASK_APP=main.py
 ENV PYTHONUNBUFFERED=1
+# Moli verifies TLS with libcurl, not the browser trust store. Point it at the
+# Debian bundle explicitly so a stale/empty default store cannot fail crawls.
+ENV MOLI_CA_CERT=/etc/ssl/certs/ca-certificates.crt
 
 # Run the application
 # The command is handled by docker-compose.yml

@@ -7,3 +7,11 @@ data/*.db-wal
 data/*.db-shm
 
 .env
+
+.venv/
+__pycache__/
+
+tests/fixtures/moli_comparison_report.json
+tests/fixtures/moli_comparison_run.log
+# Generated from the customer PageCache (real tenant URLs) - never commit.
+tests/fixtures/moli_comparison_urls.json

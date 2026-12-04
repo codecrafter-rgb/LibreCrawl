@@ -9,6 +9,9 @@ import threading
 import time
 import asyncio
 import re
+import os
+import gc
+import platform
 from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +23,43 @@ IMAGE_EXTENSIONS = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'ico', 'avif', '
 
 # Parallel HEAD checks for images and (uncrawled) external links
 HEAD_CHECK_WORKERS = 5
+
+
+def free_memory_to_os():
+    """Return freed heap pages to the OS.
+
+    CPython hands freed objects back to its own allocator, and glibc keeps those
+    arenas mapped rather than returning them. After a large crawl that means RSS
+    stays at the peak forever: the process looks like it still holds hundreds of
+    megabytes while doing nothing.
+
+    ``gc.collect()`` frees reference cycles (rows and dicts form plenty), then
+    ``malloc_trim(0)`` asks glibc to release the now-empty arenas back to the
+    kernel. Both are best-effort: ``malloc_trim`` is glibc-specific (a no-op
+    elsewhere) and needs ctypes access, so failures are ignored rather than
+    breaking a crawl.
+
+    Returns True when trim was attempted.
+    """
+    try:
+        gc.collect()
+    except Exception:
+        pass
+
+    if platform.system() != 'Linux':
+        return False
+    try:
+        import ctypes
+        import ctypes.util
+
+        libc_name = ctypes.util.find_library('c')
+        if not libc_name:
+            return False
+        libc = ctypes.CDLL(libc_name)
+        libc.malloc_trim(0)
+        return True
+    except Exception:
+        return False
 
 
 def classify_fetch_error(exc_or_msg):
@@ -149,6 +189,12 @@ class WebCrawler:
         # Thread reference
         self.crawl_thread = None
 
+        # Memory release after a crawl. A finished crawl keeps its rows so the
+        # UI can export them, but holding them forever is what made an idle
+        # process sit at its peak. The timer drops them a few minutes later.
+        self._release_timer = None
+        self._results_released_at = None
+
         # Robots.txt cache
         self._robots_cache = {}
 
@@ -219,7 +265,7 @@ class WebCrawler:
             'enable_javascript': False,
             'js_wait_time': 3,
             'js_timeout': 30,
-            'js_browser': 'chromium',
+            'js_browser': 'moli',
             'js_headless': True,
             'js_user_agent': 'LibreCrawl/1.0 (Web Crawler with JavaScript)',
             'js_viewport_width': 1920,
@@ -380,6 +426,8 @@ class WebCrawler:
 
     def _reset_state(self):
         """Reset crawler state"""
+        # A new crawl supersedes any pending release from the previous one.
+        self._cancel_release()
         if self.link_manager:
             self.link_manager.reset()
         if self.issue_detector:
@@ -455,6 +503,9 @@ class WebCrawler:
         if self.js_renderer:
             asyncio.run(self.js_renderer.cleanup())
             self.js_renderer = None
+
+        # A stopped crawl also holds rows that no longer need to stay resident.
+        self.schedule_release()
 
         return True, "Crawl and PageSpeed analysis stopped"
 
@@ -721,8 +772,86 @@ class WebCrawler:
             'memory': self.memory_monitor.get_stats(),
             'memory_data': data_sizes,
             'demo_stopped': self._demo_limit_reached,
-            'demo_mode': self.config.get('demo_mode', False)
+            'demo_mode': self.config.get('demo_mode', False),
+            # True once the finished crawl's rows were dropped to reclaim RAM.
+            # The UI should tell the user to reopen the crawl from history
+            # instead of showing an empty result set.
+            'results_released': self.results_released,
         }
+
+    def schedule_release(self, delay_seconds=None):
+        """Drop in-memory results a few minutes after a crawl finishes.
+
+        Rows are kept after a crawl so the UI can export them, but keeping them
+        for the lifetime of the session is what left an idle process sitting at
+        its peak. Persisted crawls reload from the database on demand, so
+        dropping the in-memory copy only costs a reload, not data.
+
+        The delay is a grace period: the user has just finished a crawl and is
+        most likely to export or inspect it right then.
+        """
+        if delay_seconds is None:
+            delay_seconds = float(os.environ.get('CRAWL_RESULTS_TTL_SECONDS', '180'))
+        self._cancel_release()
+
+        def _release():
+            try:
+                self.release_results()
+            except Exception as e:
+                print(f"Error releasing crawl results: {e}")
+
+        self._release_timer = threading.Timer(delay_seconds, _release)
+        self._release_timer.daemon = True
+        self._release_timer.start()
+
+    def _cancel_release(self):
+        timer = self._release_timer
+        self._release_timer = None
+        if timer:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def release_results(self):
+        """Free the in-memory crawl data, keeping status and stats intact.
+
+        The event log is emptied too: it holds references to the same dicts, so
+        clearing only ``crawl_results`` would keep every row alive.
+        """
+        if self.is_running:
+            # A crawl in progress still needs its data.
+            return False
+
+        with self.results_lock:
+            released = len(self.crawl_results)
+            self.crawl_results.clear()
+            self._head_status_cache.clear()
+            self._synthesized_urls.clear()
+
+        # Link and issue rows are as large as URL rows for a real crawl.
+        try:
+            if self.link_manager:
+                self.link_manager.reset()
+            if self.issue_detector:
+                self.issue_detector.reset()
+        except Exception:
+            pass
+
+        self.event_log.new_epoch()
+        self._results_released_at = time.time()
+
+        note = ("Results released from memory to save RAM. Open the crawl from "
+                "history to reload them.")
+        self._release_note = note
+        print(f"Released {released} in-memory crawl rows")
+        free_memory_to_os()
+        return True
+
+    @property
+    def results_released(self):
+        """True when a finished crawl's rows were dropped from memory."""
+        return bool(getattr(self, '_results_released_at', None)) and not self.crawl_results
 
     def get_status(self):
         """Full status snapshot including data arrays (initial load, save, export)"""
@@ -1002,6 +1131,9 @@ class WebCrawler:
 
         # Mark crawl as complete
         self.is_running = False
+        # Keep the rows available for a few minutes (exports, inspection), then
+        # drop them and hand the freed pages back to the OS.
+        self.schedule_release()
         if self._demo_limit_reached:
             print(f"Crawl stopped (demo limit). User memory: {self.user_memory.total_mb:.0f}MB. Crawled: {self.stats['crawled']}")
         else:
@@ -1205,7 +1337,11 @@ class WebCrawler:
                 'url': url,
                 'status_code': status_code,
                 'error_type': None,
-                'content_type': 'text/html',
+                # A rendered page is not necessarily HTML: a PDF or image
+                # navigated to directly also has a DOM wrapper. Report what the
+                # server sent, falling back to text/html only when the response
+                # carried no usable type.
+                'content_type': timing.get('content_type') or 'text/html',
                 'size': len(html_content.encode('utf-8')),
                 'is_internal': is_internal,
                 'depth': depth,
@@ -1247,6 +1383,23 @@ class WebCrawler:
                 'linked_from': [],
                 'javascript_rendered': True
             }
+
+            # Record the redirect chain, as the HTTP path does. Previously this
+            # was always empty for JS crawls, so redirect issues never fired.
+            if timing.get('redirects'):
+                result['redirects'] = timing['redirects']
+                if final_url and final_url != url:
+                    result['redirected_to'] = final_url
+
+            # Only parse HTML. A rendered PDF/image has a DOM wrapper full of
+            # browser internals, and extracting SEO fields from it produced
+            # nonsense titles and word counts.
+            is_html = 'html' in (result['content_type'] or 'text/html')
+            if not is_html:
+                result['linked_from'] = self.link_manager.get_source_pages(url)
+                result['response_time'] = round(timing.get('response_ms') or 0, 2)
+                result['render_time'] = round(timing.get('render_ms') or 0, 2)
+                return result
 
             # Parse HTML
             soup = BeautifulSoup(html_content, 'html.parser')
@@ -1309,6 +1462,10 @@ class WebCrawler:
 
     async def _crawl_async_with_js(self):
         """Async crawling loop for JavaScript rendering"""
+        # If the browser cannot start there is no crawl to run. Track it so the
+        # finally block marks the crawl failed instead of "completed" with zero
+        # pages, which reads like a site with no content.
+        engine_error = None
         try:
             # Initialize JavaScript renderer
             await self.js_renderer.initialize()
@@ -1405,6 +1562,12 @@ class WebCrawler:
                     self._run_pagespeed_analysis()
                     self.is_running_pagespeed = False
 
+        except Exception as e:
+            # Browser launch/attach failures land here; the finally block below
+            # turns this into a failed crawl status.
+            engine_error = str(e)
+            print(f"JavaScript rendering failed: {e}")
+
         finally:
             if not self._demo_limit_reached:
                 # Update all linked_from fields before completing
@@ -1423,13 +1586,21 @@ class WebCrawler:
                 from src.crawl_db import set_crawl_status
                 if self._demo_limit_reached:
                     set_crawl_status(self.crawl_id, 'demo_stopped')
+                elif engine_error:
+                    set_crawl_status(self.crawl_id, 'failed')
                 else:
                     set_crawl_status(self.crawl_id, 'completed')
 
             # Clean up
             await self.js_renderer.cleanup()
             self.is_running = False
-            print(f"Crawl completed. Discovered: {self.stats['discovered']}, Crawled: {self.stats['crawled']}")
+            # Same grace period as the HTTP path: rows stay exportable for a
+            # few minutes, then are dropped and the memory returned to the OS.
+            self.schedule_release()
+            if engine_error:
+                print(f"Crawl failed: JavaScript renderer unavailable ({engine_error})")
+            else:
+                print(f"Crawl completed. Discovered: {self.stats['discovered']}, Crawled: {self.stats['crawled']}")
 
     def _detect_duplication_issues(self, duplication_threshold):
         """Run duplication detection and journal/track/batch the new issues"""

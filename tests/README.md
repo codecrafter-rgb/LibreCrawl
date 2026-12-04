@@ -58,3 +58,37 @@ It verifies, on every run:
 
 On failure it prints the poll history (sequence numbers, event counts, epoch
 changes) so the violation can be explained rather than just reported.
+
+## js_engine_compare.py
+
+Compares LibreCrawl's current JavaScript path (Playwright Chromium launch) with
+[Moli](https://github.com/lexmount/moli) over CDP, using the same wait/timeout
+settings and `SEOExtractor` parsing.
+
+**URL list** — built from BoostSEO `CrawledPage` rows plus a few public fixtures:
+
+```bash
+# In app/ (Postgres must be up; wasp dev DB is usually localhost:5432)
+npm install --no-save pg   # once, if pg is not in package.json yet
+DATABASE_URL='postgresql://postgresWaspDevUser:postgresWaspDevPass@localhost:5432/OpenSaaS-e726d43bca' \
+  node scripts/export-page-cache-urls.mjs
+```
+
+Writes `tests/fixtures/moli_comparison_urls.json`. **That file is gitignored on
+purpose** — it contains real customer URLs from the page cache. Without it the
+harness falls back to eight public URLs, so it still runs out of the box.
+
+**Run comparison** (installs Moli separately; see moli README):
+
+```bash
+cd LibreCrawl
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt && python -m playwright install chromium
+export PATH="$HOME/.local/bin:$PATH"
+python tests/js_engine_compare.py              # full fixture
+python tests/js_engine_compare.py --limit 20     # smoke subset
+```
+
+Produces `tests/fixtures/moli_comparison_report.json` and prints a summary. Exit
+code is non-zero when Moli fails more often than Chromium, or when more than 10%
+of URLs diverge on title/meta/h1/word count (with a 10% word-count tolerance).

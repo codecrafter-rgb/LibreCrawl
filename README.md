@@ -49,7 +49,7 @@ chmod +x start-librecrawl.sh
 1. Checks for Docker - if found, runs LibreCrawl in a container (recommended)
 2. If no Docker, checks for Python - if not found, downloads and installs it (Windows only *temporairly disabled since it causes some bat issues*)
 3. Installs all dependencies automatically (`pip install -r requirements.txt`)
-4. Installs Playwright browsers for JavaScript rendering
+4. Installs the Moli browser for JavaScript rendering (bundled in Docker)
 5. Starts LibreCrawl in local mode (no authentication)
 6. Opens your browser to `http://localhost:5000`
 
@@ -127,8 +127,15 @@ pip install -r requirements.txt
 
 3. For JavaScript rendering support (optional):
 ```bash
-playwright install chromium
+# Moli is the default engine and needs no separate browser download.
+# Docker images bundle it; locally, install the binary once:
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh | sh
 ```
+
+Chromium is no longer started automatically. If you deliberately want it as a
+fallback when Moli is unavailable, install it (`playwright install chromium`)
+and set `LIBRECRAWL_JS_FALLBACK_CHROMIUM=1`.
 
 4. Run the application:
 ```bash
@@ -290,7 +297,10 @@ Click "Settings" to configure:
 
 - **Crawler settings**: depth (up to 5M URLs), delays, external links
 - **Request settings**: user agent, timeouts, proxy, robots.txt
-- **JavaScript rendering**: browser engine, wait times, viewport size
+- **JavaScript rendering**: browser engine (Moli by default, since it is bundled), wait times, viewport size
+- **Moli resource policy** (`MOLI_RESOURCES` env var): `all` by default, matching
+  Chromium by fetching every subresource family. `image` is faster but skips
+  fonts/media; `none` is fastest; raw Moli flags also work. CSS always loads.
 - **Filters**: file types and URL patterns to include/exclude
 - **Export options**: formats and fields to export
 - **Custom CSS**: personalize the UI appearance with custom styles

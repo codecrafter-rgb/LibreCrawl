@@ -378,9 +378,9 @@ def test_discovered_counts_image_rows():
 
 def test_js_response_time_excludes_render_wait():
     """Issue #93: response_time included js_wait_time, flagging every page."""
-    if not _playwright_available():
+    if not _js_engine_available():
         result('js response time excludes the render wait', True,
-               'skipped, playwright not installed')
+               'skipped, no JavaScript engine installed (moli or playwright)')
         return
 
     site = BASE_PORT + 8
@@ -607,6 +607,17 @@ def _playwright_available():
         return True
     except ImportError:
         return False
+
+
+def _js_engine_available():
+    """True when at least one JavaScript engine can actually run.
+
+    The default engine is the bundled Moli binary; Playwright's Chromium is a
+    manual escape hatch, so a missing Moli means the JS test cannot run.
+    """
+    from src.core.js_renderer import find_moli_binary
+    return bool(find_moli_binary()) or _playwright_available()
+
 
 
 TESTS = (

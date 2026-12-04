@@ -312,6 +312,10 @@ def cleanup_old_instances():
 
         if sessions_to_remove:
             print(f"Cleaned up {len(sessions_to_remove)} inactive crawler instances")
+            # Dropping the instances frees the objects but glibc keeps the
+            # arenas mapped; hand the pages back so RSS actually falls.
+            from src.crawler import free_memory_to_os
+            free_memory_to_os()
 
 def start_cleanup_thread():
     """Start background thread to cleanup old instances"""
@@ -1151,50 +1155,162 @@ def list_crawls():
 import asyncio
 from playwright.async_api import async_playwright
 
+from src.core.js_renderer import (
+    find_moli_binary,
+    MoliServer,
+    moli_listen_url,
+    terminate_process,
+)
+
 #
 # Render endpoint for opening a page
 #
 
+
+def _moli_available():
+    return find_moli_binary() is not None
+
+
+def _moli_serve_command(resources):
+    """`moli serve` argv for a one-shot render, without starting it."""
+    server = MoliServer(find_moli_binary(), port=0, resources=resources)
+    return server._command()
+
+
+async def _wait_for_moli(proc):
+    """Read moli's stderr until it reports its listening address."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        line = await asyncio.wait_for(proc.stderr.readline(), timeout=0.5)
+        if not line:
+            if proc.returncode is not None:
+                raise RuntimeError(f'moli serve exited with {proc.returncode}')
+            continue
+        url = moli_listen_url(line.decode(errors='replace'))
+        if url:
+            return url
+    raise RuntimeError('moli serve did not report a listening port')
+
+
+def _terminate(proc):
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+
 @app.route('/api/render', methods=['POST'])
 def render_page():
+    """Render one page and return its HTML.
+
+    Two callers need different things, so the resource profile is explicit:
+
+    ``profile: "serp"`` (default)
+        Single search-results page. DOM only: stylesheets and images are
+        aborted. Result markup is plain HTML, so skipping assets is 3-5x faster
+        and costs nothing in accuracy.
+
+    ``profile: "page"``
+        A page being audited for SEO. Loads every resource family, matching a
+        real browser: CSS changes computed styles and hidden-content
+        detection, and lazy/JS-mounted images only exist once assets load.
+    """
     data = request.get_json() or {}
     url = data.get('url')
 
     if not url:
         return jsonify({'success': False, 'error': 'URL is required'}), 400
 
+    profile = (data.get('profile') or 'serp').lower()
+    if profile not in ('serp', 'page'):
+        return jsonify({'success': False, 'error': "profile must be 'serp' or 'page'"}), 400
+
     async def _render():
         async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True,
-                args=['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu']
-            )
-            # Create isolated page context
-            page = await browser.new_page(
-                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-                viewport={'width': 1280, 'height': 800}
-            )
-
-            # Block heavy assets (images, fonts, css) to make rendering 3-5x faster
-            await page.route('**/*', lambda route: (
-                route.abort() 
-                if route.request.resource_type in ['image', 'media', 'font', 'stylesheet'] 
-                else route.continue_()
-            ))
-
-            # Navigate and let client-side JS hydrate
-            await page.goto(url, wait_until='domcontentloaded', timeout=15000)
-            await page.wait_for_timeout(1000)
-
-            html = await page.content()
-            await browser.close()
-            return html
+            if _moli_available():
+                # One Moli process per request: /api/render is stateless and
+                # request-scoped, so it must not leak a long-lived browser.
+                cmd = _moli_serve_command(resources='all' if profile == 'page' else 'none')
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    cdp_url = await _wait_for_moli(proc)
+                    browser = await p.chromium.connect_over_cdp(cdp_url)
+                    try:
+                        return await _render_html(browser, url, profile)
+                    finally:
+                        await browser.close()
+                finally:
+                    _terminate(proc)
+            else:
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu']
+                )
+                try:
+                    return await _render_html(browser, url, profile)
+                finally:
+                    await browser.close()
 
     try:
-        html = asyncio.run(_render())
-        return jsonify({'success': True, 'html': html})
+        html, ttfb_ms = asyncio.run(_render())
+        return jsonify({
+            'success': True,
+            'html': html,
+            # Document response time, excluding asset loading and the hydration
+            # wait. Callers that show "response time" must use this rather than
+            # timing the whole request.
+            'ttfbMs': round(ttfb_ms, 1) if ttfb_ms is not None else None,
+        })
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
+
+
+async def _render_html(browser, url, profile):
+    """Navigate, optionally block assets, and return the rendered HTML.
+
+    No user-agent override: Moli already presents a coherent Chrome identity
+    (`navigator.userAgent` reports its real Chrome build, `webdriver` is false).
+    Forcing a different string here would only produce a mismatch between the
+    UA header and the engine's actual fingerprint.
+
+    Returns ``(html, ttfb_ms)`` where ``ttfb_ms`` is the document response time
+    as measured by the browser, not the wall clock of the whole render. Page
+    comparison shows this number, so including the render wait or asset loading
+    would report the renderer's cost as the site's response time.
+    """
+    page = await browser.new_page(viewport={'width': 1280, 'height': 800})
+    if profile == 'serp':
+        # Search result markup is server-rendered; assets only add latency.
+        await page.route('**/*', lambda route: (
+            route.abort()
+            if route.request.resource_type in ['image', 'media', 'font', 'stylesheet']
+            else route.continue_()
+        ))
+
+    started = time.monotonic()
+    doc_response = {}
+
+    def _on_response(resp):
+        try:
+            if 'ms' not in doc_response and resp.request.resource_type == 'document':
+                doc_response['ms'] = (time.monotonic() - started) * 1000
+        except Exception:
+            pass
+
+    page.on('response', _on_response)
+    try:
+        await page.goto(url, wait_until='domcontentloaded', timeout=15000)
+    finally:
+        try:
+            page.remove_listener('response', _on_response)
+        except Exception:
+            pass
+    await page.wait_for_timeout(1000)
+    html = await page.content()
+    await page.close()
+    return html, doc_response.get('ms')
     
 #####
 
@@ -2016,9 +2132,12 @@ def main():
 
     # Run Flask server with Waitress (production-grade WSGI server)
     from waitress import serve
-    print("Starting LibreCrawl on http://localhost:5000")
+    # PORT keeps local runs from fighting the container on 5000 and lets
+    # Railway-style hosts inject their own port.
+    port = int(os.environ.get('PORT', '5000'))
+    print(f"Starting LibreCrawl on http://localhost:{port}")
     print("Using Waitress WSGI server with multi-threading support")
-    serve(app, host='0.0.0.0', port=5000, threads=8)
+    serve(app, host='0.0.0.0', port=port, threads=8)
 
 if __name__ == '__main__':
     main()

@@ -833,11 +833,12 @@
                     <div class="setting-group" id="jsBrowserGroup" style="display: none;">
                         <label for="jsBrowser">Browser Engine</label>
                         <select id="jsBrowser">
-                            <option value="chromium">Chromium (Recommended)</option>
+                            <option value="moli">Moli (bundled, low memory)</option>
+                            <option value="chromium">Chromium (Playwright)</option>
                             <option value="firefox">Firefox</option>
                             <option value="webkit">WebKit (Safari)</option>
                         </select>
-                        <span class="setting-help">Browser engine for JavaScript rendering</span>
+                        <span class="setting-help">Browser engine for JavaScript rendering. Moli ships with the image; the Playwright engines are fallbacks.</span>
                     </div>
 
                     <div class="setting-group" id="jsHeadlessGroup" style="display: none;">

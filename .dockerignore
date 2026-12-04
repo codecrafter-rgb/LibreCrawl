@@ -1,0 +1,14 @@
+# Keep the image small: nothing here is needed to run LibreCrawl.
+.git
+.gitignore
+.venv
+__pycache__
+**/__pycache__
+*.pyc
+data
+users.db
+.env
+tests/fixtures/moli_comparison_report.json
+tests/fixtures/moli_comparison_run.log
+start-librecrawl.sh
+start-librecrawl.bat

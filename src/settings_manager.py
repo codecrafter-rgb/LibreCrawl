@@ -120,7 +120,7 @@ class SettingsManager:
             'enableJavaScript': False,
             'jsWaitTime': 3,
             'jsTimeout': 30,
-            'jsBrowser': 'chromium',
+            'jsBrowser': 'moli',
             'jsHeadless': True,
             'jsUserAgent': 'LibreCrawl/1.0 (Web Crawler with JavaScript)',
             'jsViewportWidth': 1920,

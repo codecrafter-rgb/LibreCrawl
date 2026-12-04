@@ -48,7 +48,7 @@ let defaultSettings = {
     enableJavaScript: false,
     jsWaitTime: 3,
     jsTimeout: 30,
-    jsBrowser: 'chromium',
+    jsBrowser: 'moli',
     jsHeadless: true,
     jsUserAgent: 'LibreCrawl/1.0 (Web Crawler with JavaScript)',
     jsViewportWidth: 1920,
