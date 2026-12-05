@@ -325,6 +325,16 @@ class CrawlProcessProxy:
             # how results are collected), and returning an empty snapshot would
             # look like a crawl that found nothing.
             return self._status_from_db()
+
+        # While the crawl is running, callers only need status/stats: sending
+        # every row on each poll serialises tens of thousands of dicts, which
+        # is expensive for both sides and pointless mid-crawl (the rows are
+        # incomplete anyway). BoostSEO treats `urls` as optional and falls back
+        # to stats.crawled, so the light view is enough while running.
+        light = self.get_status_light()
+        if light.get('status') == 'running':
+            return light
+
         reply = self._request('status')
         if reply and reply[0] == 'status':
             # Cache only the light view. Keeping the full snapshot would hold
