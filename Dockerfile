@@ -113,6 +113,20 @@ ENV PYTHONUNBUFFERED=1
 # Debian bundle explicitly so a stale/empty default store cannot fail crawls.
 ENV MOLI_CA_CERT=/etc/ssl/certs/ca-certificates.crt
 
+# glibc gives every thread that allocates its own malloc arena (default limit
+# 8 x CPU cores), and freed pages often stay mapped inside those arenas. A
+# crawl spawns worker, auto-save and sitemap threads repeatedly, so without a
+# cap the resident set ratchets up across crawls and never comes back down:
+# observed 240MB resident while Python held only ~5k live objects.
+#
+# This does NOT limit concurrency: threads are unaffected, they just share two
+# memory pools instead of each getting a private one. Crawling is I/O bound, so
+# the added lock contention is negligible next to the memory saved.
+ENV MALLOC_ARENA_MAX=2
+# Return freed pages to the OS sooner instead of keeping them for reuse.
+ENV MALLOC_TRIM_THRESHOLD_=131072
+ENV MALLOC_MMAP_THRESHOLD_=131072
+
 # Run the application
 # The command is handled by docker-compose.yml
 CMD ["python", "main.py"]
