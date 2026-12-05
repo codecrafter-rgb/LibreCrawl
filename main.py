@@ -291,14 +291,56 @@ def get_session_settings():
         return crawler_instances[session_id]['settings']
 
 def cleanup_old_instances():
-    """Remove crawler instances that haven't been accessed in 1 hour"""
-    timeout = timedelta(hours=1)
+    """Remove crawler instances that are finished and no longer being used.
+
+    Two different timeouts, because the two cases cost very different amounts
+    of memory:
+
+    * A crawl that is still running must never be evicted.
+    * A finished crawl holds its rows in ``WebCrawler`` until the release timer
+      drops them, then keeps a mostly-empty object around. Keeping that for an
+      hour is what accumulated 24 instances and 223MB of data on one process.
+      A short idle timeout is enough: finished crawls are reloaded from SQLite
+      on demand, so eviction only costs a reload.
+    """
+    idle_timeout = timedelta(
+        seconds=int(os.environ.get('IDLE_INSTANCE_TTL_SECONDS', '600'))
+    )
+    empty_timeout = timedelta(
+        seconds=int(os.environ.get('EMPTY_INSTANCE_TTL_SECONDS', '120'))
+    )
     now = datetime.now()
 
     with instances_lock:
         sessions_to_remove = []
         for session_id, instance_data in crawler_instances.items():
-            if now - instance_data['last_accessed'] > timeout:
+            crawler = instance_data.get('crawler')
+            idle_for = now - instance_data['last_accessed']
+            running = crawler is not None and getattr(crawler, 'is_running', False)
+
+            if running:
+                # Never evict a live crawl. last_accessed only moves when the
+                # session is touched, and a long crawl can run for an hour
+                # without being polled, so an idle-time rule here would kill
+                # work that is still progressing. Genuinely stuck crawls are
+                # handled by crash recovery on restart instead.
+                continue
+
+            # An instance holding no crawl rows is only useful for its settings
+            # (which live in SettingsManager, separately) and is cheap to
+            # recreate. Rotating cookies create one per request, so these are
+            # evicted almost immediately rather than accumulating.
+            #
+            # Checks crawl_results rather than crawl_id: crawl_id is never
+            # cleared, so it stays truthy long after the rows were released and
+            # would keep an empty instance alive for the full idle timeout.
+            has_data = bool(
+                crawler is not None
+                and getattr(crawler, 'crawl_results', None)
+            )
+            limit = idle_timeout if has_data else empty_timeout
+
+            if idle_for > limit:
                 sessions_to_remove.append(session_id)
 
         for session_id in sessions_to_remove:
@@ -321,7 +363,10 @@ def start_cleanup_thread():
     """Start background thread to cleanup old instances"""
     def cleanup_loop():
         while True:
-            time.sleep(300)  # Check every 5 minutes
+            # Checked often so a finished crawl's memory is reclaimed promptly;
+            # the eviction decision itself is based on each instance's own
+            # idle time, not on this interval.
+            time.sleep(60)
             try:
                 cleanup_old_instances()
             except Exception as e:
