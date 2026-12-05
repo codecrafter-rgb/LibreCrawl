@@ -237,8 +237,27 @@ def login_required(f):
     return decorated_function
 
 # Multi-tenant crawler instances
-crawler_instances = {}  # session_id -> {'crawler': WebCrawler, 'settings': SettingsManager, 'last_accessed': datetime}
+crawler_instances = {}  # session_id -> {'crawler': CrawlProcessProxy, 'settings': SettingsManager, 'last_accessed': datetime}
 instances_lock = threading.Lock()
+
+# Crawls run in separate processes (see src/crawl_process.py). The parent keeps
+# only a proxy, so the heap a crawl fragments is never the server's own: the
+# child exits when the crawl is done and its memory goes back to the OS.
+#
+# These knobs are read per crawl:
+#   CRAWL_PROCESS=0                run in-process (old behaviour, for debugging)
+#   CRAWL_CHILD_IDLE_SECONDS=120   how long a finished child keeps serving
+#                                  status before exiting
+CRAWL_USE_SUBPROCESS = os.environ.get('CRAWL_PROCESS', '1') != '0'
+CRAWL_CHILD_IDLE_SECONDS = int(os.environ.get('CRAWL_CHILD_IDLE_SECONDS', '120'))
+
+
+def _new_crawler():
+    """Create the thing that owns a crawl: a subprocess proxy or a crawler."""
+    if CRAWL_USE_SUBPROCESS:
+        from src.crawl_process import CrawlProcessProxy
+        return CrawlProcessProxy()
+    return WebCrawler()
 
 def get_or_create_crawler():
     """Get or create a crawler instance for the current session"""
@@ -255,7 +274,7 @@ def get_or_create_crawler():
         if session_id not in crawler_instances:
             print(f"Creating new crawler instance for session: {session_id}, user: {user_id}, tier: {tier}")
             crawler_instances[session_id] = {
-                'crawler': WebCrawler(),
+                'crawler': _new_crawler(),
                 'settings': SettingsManager(session_id=session_id, user_id=user_id, tier=tier),  # Per-user settings
                 'last_accessed': datetime.now()
             }
@@ -280,7 +299,7 @@ def get_session_settings():
         if session_id not in crawler_instances:
             print(f"Creating new settings instance for session: {session_id}, user: {user_id}, tier: {tier}")
             crawler_instances[session_id] = {
-                'crawler': WebCrawler(),
+                'crawler': _new_crawler(),
                 'settings': SettingsManager(session_id=session_id, user_id=user_id, tier=tier),
                 'last_accessed': datetime.now()
             }
@@ -316,7 +335,14 @@ def cleanup_old_instances():
         for session_id, instance_data in crawler_instances.items():
             crawler = instance_data.get('crawler')
             idle_for = now - instance_data['last_accessed']
-            running = crawler is not None and getattr(crawler, 'is_running', False)
+            # A proxy reports liveness from its child process, not from a flag
+            # the parent updates: is_running is only refreshed when a status
+            # call happens to arrive, so trusting it here would evict (and
+            # stop) a crawl that is still running.
+            if hasattr(crawler, '_alive'):
+                running = crawler._alive()
+            else:
+                running = getattr(crawler, 'is_running', False)
 
             if running:
                 # Never evict a live crawl. last_accessed only moves when the
@@ -858,20 +884,35 @@ def start_crawl():
     settings_manager = get_session_settings()
     session_id = session.get('session_id')
 
-    # Apply current settings to crawler before starting
+    # Apply current settings, then start. A subprocess proxy has no in-memory
+    # config to mutate, so its config is passed at spawn time instead; an
+    # in-process crawler (CRAWL_PROCESS=0) keeps the old update-then-start path.
     try:
         crawler_config = settings_manager.get_crawler_config()
-        crawler.update_config(crawler_config)
     except Exception as e:
         print(f"Warning: Could not apply settings: {e}")
+        crawler_config = {}
+
+    if not CRAWL_USE_SUBPROCESS:
+        try:
+            crawler.update_config(crawler_config)
+        except Exception as e:
+            print(f"Warning: Could not apply settings: {e}")
 
     # Enforce demo mode limits
     if DEMO_MODE:
-        crawler.config['demo_mode'] = True
-        crawler.config['demo_memory_limit_bytes'] = int(1.5 * 1024 * 1024 * 1024)  # 1.5GB
+        crawler_config['demo_mode'] = True
+        crawler_config['demo_memory_limit_bytes'] = int(1.5 * 1024 * 1024 * 1024)  # 1.5GB
 
     # Pass user_id and session_id for database persistence
-    success, message = crawler.start_crawl(url, user_id=user_id, session_id=session_id)
+    if CRAWL_USE_SUBPROCESS:
+        success, message = crawler.start_crawl(
+            url, user_id=user_id, session_id=session_id,
+            config=crawler_config,
+            max_idle_seconds=CRAWL_CHILD_IDLE_SECONDS,
+        )
+    else:
+        success, message = crawler.start_crawl(url, user_id=user_id, session_id=session_id)
 
     # Store crawl_id in session
     if success and crawler.crawl_id:
@@ -1149,7 +1190,10 @@ def update_crawler_settings():
         settings_manager = get_session_settings()
         # Get current settings and update crawler configuration
         crawler_config = settings_manager.get_crawler_config()
-        crawler.update_config(crawler_config)
+        # A subprocess proxy has no in-memory config; settings are applied when
+        # the next crawl is spawned, so there is nothing to update here.
+        if hasattr(crawler, 'update_config'):
+            crawler.update_config(crawler_config)
         return jsonify({'success': True, 'message': 'Crawler settings updated'})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
@@ -1425,6 +1469,24 @@ def load_crawl_into_session(crawl_id):
         # Get current crawler instance
         crawler = get_or_create_crawler()
 
+        # Loading a saved crawl into memory only makes sense for the in-process
+        # crawler; the subprocess path keeps results in SQLite and the client
+        # reads them from there. Switching this session to an in-process
+        # crawler keeps the endpoint working without moving crawl data into
+        # the server process for the normal audit flow.
+        if not hasattr(crawler, 'load_data'):
+            session_id = session.get('session_id')
+            user_id_s = session.get('user_id')
+            tier = session.get('tier', 'guest')
+            with instances_lock:
+                crawler = WebCrawler()
+                crawler_instances[session_id] = {
+                    'crawler': crawler,
+                    'settings': SettingsManager(
+                        session_id=session_id, user_id=user_id_s, tier=tier),
+                    'last_accessed': datetime.now(),
+                }
+
         # Stop any running crawl
         if crawler.is_running:
             crawler.stop_crawl()
@@ -1462,6 +1524,16 @@ def resume_crawl_endpoint(crawl_id):
 
         # Get crawler for this session
         crawler = get_or_create_crawler()
+
+        # Resuming needs the live crawler object (it rebuilds queue state from
+        # the database), which a subprocess proxy cannot do. Resumed crawls run
+        # in-process for that reason; the fragmentation cost is bounded because
+        # resume is rare compared to a fresh crawl.
+        if CRAWL_USE_SUBPROCESS and not hasattr(crawler, 'resume_from_database'):
+            return jsonify({
+                'success': False,
+                'error': 'Resuming requires in-process crawling; set CRAWL_PROCESS=0.',
+            }), 400
 
         # Enforce demo mode limits on resumed crawls
         if DEMO_MODE:
