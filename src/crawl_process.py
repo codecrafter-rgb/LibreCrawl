@@ -105,11 +105,11 @@ def _child_main(conn, url, user_id, session_id, config, max_idle_seconds):
                 exit_reason = 'crawl finished'
                 # Record the final status before leaving the loop: the parent
                 # keeps this as its last-known snapshot, which is what it serves
-                # once this process is gone.
+                # once this process is gone. Deliberately light - the rows stay
+                # in SQLite and the parent must not hold them.
                 final_status = None
                 try:
                     final_status = crawler.get_status_light()
-                    final_status['urls'] = crawler.get_status().get('urls', [])
                 except Exception:
                     final_status = None
                 idle_deadline = time.monotonic() + max_idle_seconds
@@ -311,12 +311,10 @@ class CrawlProcessProxy:
                     'results_released': True}
         reply = self._request('light')
         if reply and reply[0] == 'light':
-            self._last_status = reply[1]
-            self.is_running = reply[1].get('status') == 'running'
+            self._cache_light(reply[1])
             return reply[1]
         if reply and reply[0] == 'final':
-            self._last_status = reply[1]
-            self.is_running = False
+            self._cache_light(reply[1])
             return reply[1]
         return self._last_status or {'status': 'idle', 'stats': {}, 'progress': 0}
 
@@ -329,10 +327,22 @@ class CrawlProcessProxy:
             return self._status_from_db()
         reply = self._request('status')
         if reply and reply[0] == 'status':
-            self._last_status = reply[1]
-            self.is_running = reply[1].get('status') == 'running'
+            # Cache only the light view. Keeping the full snapshot would hold
+            # every url/link/issue dict in the parent, which is exactly the
+            # retention the subprocess exists to prevent (observed: 87k links
+            # kept the server at 115MB with the child long gone).
+            self._cache_light(reply[1])
             return reply[1]
         return self._status_from_db()
+
+    def _cache_light(self, status):
+        """Remember status/stats only, never the row arrays."""
+        if not isinstance(status, dict):
+            return
+        light = {k: v for k, v in status.items()
+                 if k not in ('urls', 'links', 'issues')}
+        self._last_status = light
+        self.is_running = status.get('status') == 'running'
 
     def _status_from_db(self):
         """Rebuild a status snapshot from the persisted crawl, when available."""
