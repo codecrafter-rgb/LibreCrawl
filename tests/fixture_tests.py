@@ -26,6 +26,7 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -529,7 +530,20 @@ def test_export_formats_apply_to_every_data_type():
     # Streaming endpoint (active or loaded crawl): seed this session's crawler.
     client.get('/api/crawl_status?stats_only=1')
     with client.session_transaction() as s:
-        crawler = app_module.crawler_instances[s['session_id']]['crawler']
+        session_id = s['session_id']
+
+    # Export reads crawl_results / link_manager / issue_detector off whichever
+    # crawler the session holds. A subprocess proxy has no settable state (its
+    # rows live in SQLite and its properties are read-only), so this test swaps
+    # in an in-process crawler - the shape it was written against.
+    from src.crawler import WebCrawler
+    crawler = WebCrawler()
+    with app_module.instances_lock:
+        app_module.crawler_instances[session_id] = {
+            'crawler': crawler,
+            'settings': app_module.crawler_instances[session_id]['settings'],
+            'last_accessed': datetime.now(),
+        }
     crawler.crawl_results = urls
     crawler.issue_detector = IssueDetector()
     crawler.issue_detector.detected_issues = list(issues)

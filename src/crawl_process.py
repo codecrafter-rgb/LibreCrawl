@@ -166,26 +166,76 @@ def _child_main(conn, url, user_id, session_id, config, max_idle_seconds,
 class ProxyEventLog:
     """Stand-in for ``CrawlEventLog`` on the parent side.
 
-    The real journal lives in the crawl process, which the parent does not
-    hold. Incremental polling therefore always reports a reset: the client
-    refetches the full snapshot instead of receiving a delta. That is correct
-    (never stale or partial) but heavier than the in-process path, so the
-    legacy UI does one full fetch per poll.
+    The real journal lives in the crawl process. Rather than replaying it, this
+    asks the proxy for a full snapshot and returns it as one round of events:
+    the poller resets, then applies url/link/issue events exactly as it would
+    against an in-process crawler. That keeps the existing UI working without
+    teaching it a second data path.
     """
 
     epoch = 'subprocess'
 
+    def __init__(self, owner=None):
+        self._owner = owner
+        # Bumped whenever the snapshot changes shape (new crawl, loaded crawl),
+        # so a polling client resets instead of merging stale rows.
+        self.epoch = 'subprocess-0'
+
     def new_epoch(self):
-        pass
+        n = int(self.epoch.rsplit('-', 1)[-1]) + 1 if '-' in self.epoch else 1
+        self.epoch = f'subprocess-{n}'
 
     def events_since(self, seq, epoch):
-        return True, [], 0, self.epoch
+        """Return the whole crawl as events the first time, none afterwards."""
+        owner = self._owner
+        if owner is None:
+            return False, [], 0, self.epoch
+
+        reset = epoch != self.epoch
+        if not reset and seq:
+            # Client already has everything; nothing new to send. The snapshot
+            # only changes at completion, and that bumps the epoch.
+            return False, [], 0, self.epoch
+
+        urls, links, issues = owner._snapshot_rows()
+        events = []
+        events.extend({'kind': 'url', 'data': u} for u in urls)
+        events.extend({'kind': 'link', 'data': l} for l in links)
+        events.extend({'kind': 'issue', 'data': i} for i in issues)
+        return True, events, len(events), self.epoch
 
     def emit(self, kind, data):
         pass
 
     def emit_many(self, kind, items):
         pass
+
+
+class _DbLinkManager:
+    """Minimal stand-in for ``LinkManager`` backed by saved links.
+
+    The endpoints that touch ``crawler.link_manager`` only read ``all_links``
+    (exports, n-grams, link status backfill), so loading them from SQLite per
+    call is enough and keeps the parent from holding them.
+    """
+
+    def __init__(self, crawl_id):
+        self.crawl_id = crawl_id
+
+    @property
+    def all_links(self):
+        if not self.crawl_id:
+            return []
+        try:
+            from src.crawl_db import load_crawl_links
+            return load_crawl_links(self.crawl_id)
+        except Exception as e:
+            print(f"[crawl-worker] could not load links for {self.crawl_id}: {e}")
+            return []
+
+    def get_stats(self):
+        links = self.all_links
+        return {'discovered': len(links), 'pending': 0}
 
 
 class CrawlProcessProxy:
@@ -202,7 +252,7 @@ class CrawlProcessProxy:
         self.crawl_id = None
         self.is_running = False
         self.base_url = None
-        self.event_log = ProxyEventLog()
+        self.event_log = ProxyEventLog(self)
         self._timeout_start = timeout_start
         self._timeout_call = timeout_call
         self._lock = threading.Lock()
@@ -307,6 +357,50 @@ class CrawlProcessProxy:
     def _alive(self):
         return bool(self.process and self.process.is_alive() and self.conn)
 
+    # -- row access -------------------------------------------------------
+    #
+    # The HTTP API reads crawler.crawl_results and crawler.link_manager
+    # directly (exports, n-grams, visualisation, link status backfill). The
+    # proxy has no live state, so these load from SQLite on demand. That keeps
+    # the endpoints working without the parent retaining crawl data, which is
+    # the whole point of running the crawl in a child process.
+    #
+    # Loaded per call rather than cached: caching would put the rows straight
+    # back into the parent's memory.
+
+    @property
+    def crawl_results(self):
+        return self._load_urls()
+
+    @property
+    def link_manager(self):
+        return _DbLinkManager(self.crawl_id)
+
+    def _load_urls(self):
+        if not self.crawl_id:
+            return []
+        try:
+            from src.crawl_db import load_crawled_urls
+            return load_crawled_urls(self.crawl_id)
+        except Exception as e:
+            print(f"[crawl-worker] could not load urls for {self.crawl_id}: {e}")
+            return []
+
+    def _snapshot_rows(self):
+        """(urls, links, issues) for the current crawl, from SQLite."""
+        if not self.crawl_id:
+            return [], [], []
+        try:
+            from src.crawl_db import (
+                load_crawl_issues, load_crawl_links, load_crawled_urls,
+            )
+            return (load_crawled_urls(self.crawl_id),
+                    load_crawl_links(self.crawl_id),
+                    load_crawl_issues(self.crawl_id))
+        except Exception as e:
+            print(f"[crawl-worker] could not load rows for {self.crawl_id}: {e}")
+            return [], [], []
+
     def get_status_light(self):
         if not self._alive():
             if self._last_status:
@@ -316,10 +410,19 @@ class CrawlProcessProxy:
                     'results_released': True}
         reply = self._request('light')
         if reply and reply[0] == 'light':
+            was_running = self.is_running
             self._cache_light(reply[1])
+            # Rows only become final when the crawl stops. Bump the epoch so a
+            # polling client resets and pulls the completed snapshot instead of
+            # keeping the empty one it accumulated while the crawl ran.
+            if was_running and not self.is_running:
+                self.event_log.new_epoch()
             return reply[1]
         if reply and reply[0] == 'final':
+            was_running = self.is_running
             self._cache_light(reply[1])
+            if was_running:
+                self.event_log.new_epoch()
             return reply[1]
         return self._last_status or {'status': 'idle', 'stats': {}, 'progress': 0}
 
