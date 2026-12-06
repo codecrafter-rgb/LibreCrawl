@@ -68,12 +68,18 @@ LOAD_MAX_ROWS = int(os.getenv('LOAD_MAX_ROWS', '500000'))
 
 # macOS's AirPlay Receiver already listens on 5000
 DEFAULT_PORT = 5001 if sys.platform == 'darwin' else 5000
+# LIBRECRAWL_PORT wins over PORT. Platforms inject PORT for their own routing,
+# but this service's callers address a fixed port (BoostSEO's LIBRECRAWL_URL,
+# the image's EXPOSE, the compose mapping), so a platform-assigned port would
+# move the listener out from under them. The Docker image pins
+# LIBRECRAWL_PORT=5000 for exactly that reason.
+_port_raw = os.getenv('LIBRECRAWL_PORT') or os.getenv('PORT') or DEFAULT_PORT
 try:
-    PORT = int(os.getenv('PORT') or DEFAULT_PORT)
+    PORT = int(_port_raw)
     if not 1 <= PORT <= 65535:
         raise ValueError
 except ValueError:
-    sys.exit(f"PORT must be a number from 1 to 65535, got {os.getenv('PORT')!r}")
+    sys.exit(f"PORT must be a number from 1 to 65535, got {_port_raw!r}")
 ZOHO = ZohoOAuthConfig(registration_disabled=DISABLE_REGISTER)
 
 app = Flask(__name__, template_folder='web/templates', static_folder='web/static')

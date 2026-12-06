@@ -109,6 +109,10 @@ EXPOSE 5000
 # Set environment variables
 ENV FLASK_APP=main.py
 ENV PYTHONUNBUFFERED=1
+# Pin the listener port. Hosts inject PORT for their own routing, but this
+# service's callers address a fixed port (LIBRECRAWL_URL, EXPOSE, compose), so
+# LIBRECRAWL_PORT takes precedence and keeps the server on 5000 regardless.
+ENV LIBRECRAWL_PORT=5000
 # Moli verifies TLS with libcurl, not the browser trust store. Point it at the
 # Debian bundle explicitly so a stale/empty default store cannot fail crawls.
 ENV MOLI_CA_CERT=/etc/ssl/certs/ca-certificates.crt
