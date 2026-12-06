@@ -960,14 +960,17 @@ class WebCrawler:
         """Update crawler configuration"""
         self.config.update(new_config)
 
-        # Update session headers
+        # Update session headers. Use .get(): callers legitimately pass partial
+        # configs (e.g. only crawl limits), and a KeyError here raised inside
+        # the caller's try/except, silently discarding the whole settings
+        # update - the crawl then ran on defaults, ignoring max_urls.
         self.session.headers.update({
-            'User-Agent': self.config['user_agent'],
-            'Accept-Language': self.config['accept_language']
+            'User-Agent': self.config.get('user_agent', 'LibreCrawl/1.0 (Web Crawler)'),
+            'Accept-Language': self.config.get('accept_language', 'en-US,en;q=0.9')
         })
 
         # Add custom headers
-        if self.config['custom_headers']:
+        if self.config.get('custom_headers'):
             self.session.headers.update(self.config['custom_headers'])
 
         # Configure proxy if enabled
