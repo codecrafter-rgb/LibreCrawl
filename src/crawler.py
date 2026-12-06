@@ -2,6 +2,7 @@
 Main web crawler orchestrator with smooth rate limiting and modular architecture.
 Refactored for better code practices and maintainability.
 """
+import os
 import requests
 import socket
 import ssl
@@ -61,6 +62,72 @@ def free_memory_to_os():
     except Exception:
         return False
 
+class _CrawlSession(requests.Session):
+    """requests.Session that treats an unfollowable Location as the end of
+    the redirect chain.
+
+    requests parses the next hop even with allow_redirects=False (it fills
+    response.next), so a Location such as "http://[bad/" or
+    "javascript:alert(1)" raised and the 3xx response was lost: the URL was
+    reported as a failed fetch. Stopping there keeps the 3xx as the result,
+    which is what it is: a redirect nobody can follow. Network errors on a
+    followable target and too-many-redirects still raise as before.
+    """
+
+    _UNFOLLOWABLE = (ValueError, requests.exceptions.InvalidURL,
+                     requests.exceptions.InvalidSchema, requests.exceptions.MissingSchema)
+
+    def resolve_redirects(self, resp, req, *args, **kwargs):
+        generator = super().resolve_redirects(resp, req, *args, **kwargs)
+        while True:
+            try:
+                yield next(generator)
+            except StopIteration:
+                return
+            except self._UNFOLLOWABLE:
+                return
+
+
+def _header_text(value):
+    """A response header as the server meant it. http.client decodes headers
+    as latin-1, but non-ASCII header bytes are nearly always UTF-8 (requests
+    applies the same repair to Location when it follows a redirect)."""
+    if not value:
+        return ''
+    try:
+        return value.encode('latin-1').decode('utf-8')
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return value
+
+
+def _header_canonicals(link_header):
+    """URLs a Link response header declares canonical, e.g.
+    Link: <https://example.com/page>; rel="canonical"."""
+    if not link_header:
+        return []
+    try:
+        # requests joins repeated headers with ", ", Playwright with "\n"
+        links = requests.utils.parse_header_links(
+            _header_text(link_header).replace('\n', ', '))
+    except Exception:
+        return []
+    return [link['url'].strip() for link in links
+            if link.get('url') and 'canonical' in str(link.get('rel', '')).lower().split()]
+
+
+def _apply_header_canonicals(result, link_header):
+    """Merge canonicals from the Link header into the row: they count
+    towards multiple/conflicting canonicals, and stand in for the HTML
+    tag when the page has none (PDFs can only declare one this way)."""
+    urls = _header_canonicals(link_header)
+    if not urls:
+        return
+    result['canonical_header'] = urls[0]
+    result['canonicals'] = ((result.get('canonicals') or []) + urls)[:MAX_CANONICALS]
+    result['canonical_count'] = (result.get('canonical_count') or 0) + len(urls)
+    if not result.get('canonical_url'):
+        result['canonical_url'] = urls[0]
+
 
 def classify_fetch_error(exc_or_msg):
     """Classify a failed-fetch error into a coarse error_type.
@@ -70,13 +137,15 @@ def classify_fetch_error(exc_or_msg):
     Falls back to message inspection.
 
     Returns one of: 'dns_not_found', 'timeout', 'connection_refused',
-    'ssl_error', 'connection_error'.
+    'ssl_error', 'redirect_loop', 'connection_error'.
     """
     if isinstance(exc_or_msg, BaseException):
         seen = set()
         cur = exc_or_msg
         while cur is not None and id(cur) not in seen:
             seen.add(id(cur))
+            if isinstance(cur, requests.exceptions.TooManyRedirects):
+                return 'redirect_loop'
             if isinstance(cur, socket.gaierror):
                 return 'dns_not_found'
             if isinstance(cur, ssl.SSLError) or isinstance(cur, requests.exceptions.SSLError):
@@ -88,6 +157,8 @@ def classify_fetch_error(exc_or_msg):
             cur = getattr(cur, '__cause__', None) or getattr(cur, '__context__', None)
 
     msg = str(exc_or_msg).lower()
+    if 'too many redirects' in msg or 'err_too_many_redirects' in msg or 'exceeded 30 redirects' in msg:
+        return 'redirect_loop'
     dns_markers = (
         'getaddrinfo failed',
         'name or service not known',
@@ -119,6 +190,19 @@ from src.core.issue_detector import IssueDetector
 from src.core.memory_monitor import MemoryMonitor
 from src.core.memory_profiler import UserMemoryTracker
 from src.core.event_log import CrawlEventLog
+from src.core.custom_extractor import CustomExtractor
+from src.core.warc_archiver import WarcArchiver, ARCHIVES_DIR, warc_path_for_crawl
+from src.core.page_requisites import RequisiteArchiver
+from src.core.crawl_analysis import CrawlAnalyzer, ANALYSIS_ISSUES, apply_indexability
+from src.core.link_manager import normalize_url
+from src.core.seo_extractor import MAX_CANONICALS
+from src.crawl_db import ANALYSIS_KEYS
+
+# Upper bound on URLs accepted for one list-mode crawl
+MAX_LIST_URLS = 100000
+
+# Issues produced once the crawl finishes; a resumed crawl recomputes them
+RECOMPUTED_AT_FINISH = ANALYSIS_ISSUES | {'Duplicate Content Detected'}
 
 
 class WebCrawler:
@@ -129,7 +213,7 @@ class WebCrawler:
 
     def __init__(self, crawl_id=None, resume_from_db=False):
         # HTTP session
-        self.session = requests.Session()
+        self.session = _CrawlSession()
         self.session.headers.update({
             'User-Agent': 'LibreCrawl/1.0 (Web Crawler)'
         })
@@ -138,13 +222,17 @@ class WebCrawler:
         # Base URL tracking
         self.base_url = None
         self.base_domain = None
+        self.start_url = None  # the seed; never reported as an orphan
 
         # Component instances (initialized on demand)
         self.rate_limiter = None
         self.link_manager = None
         self.js_renderer = None
+        self.warc_archiver = None
+        self.requisite_archiver = None
         self.sitemap_parser = None
         self.issue_detector = None
+        self.custom_extractor = None
         self.seo_extractor = SEOExtractor()
         self.memory_monitor = MemoryMonitor()
         self.user_memory = UserMemoryTracker()
@@ -195,13 +283,30 @@ class WebCrawler:
         self._release_timer = None
         self._results_released_at = None
 
-        # Robots.txt cache
+        # Robots.txt cache, with one lock per robots URL so parallel
+        # workers on the same host fetch it once
         self._robots_cache = {}
+        self._robots_locks = {}
+        self._robots_locks_guard = threading.Lock()
+
+        # Every URL listed in the site's XML sitemaps (normalised), for the
+        # sitemap audit. Filled by background discovery; empty when no
+        # sitemap was found or discovery is off.
+        self.sitemap_urls = set()
 
         # HEAD status cache (avoids re-checking the same URL across pages)
         self._head_status_cache = {}
         # URLs already given a synthesized result row from a HEAD check
         self._synthesized_urls = set()
+
+        # How many of the issue detector's issues have been batched already
+        self._issues_taken = 0
+
+        # A headless crawl is run by an API client that reads its results
+        # back from the database, so nothing watches it live. It keeps only
+        # what the crawl itself needs in memory (see _kept_result): no links,
+        # source pages or change journal, and no issues once they are saved.
+        self.headless = False
 
         # Database persistence
         self.crawl_id = crawl_id
@@ -271,6 +376,9 @@ class WebCrawler:
             'js_viewport_width': 1920,
             'js_viewport_height': 1080,
             'js_max_concurrent_pages': 3,
+            'custom_extractors': [],
+            'list_mode': False,
+            'archive_warc': False,
             'issue_exclusion_patterns': [
                 # WordPress admin & system paths
                 '/wp-admin/*', '/wp-content/plugins/*', '/wp-content/themes/*', '/wp-content/uploads/*',
@@ -346,12 +454,47 @@ class WebCrawler:
             ]
         }
 
-    def start_crawl(self, url, user_id=None, session_id=None):
-        """Start crawling from the given URL"""
+    @staticmethod
+    def normalize_url_list(urls):
+        """Clean a pasted URL list: add a scheme where missing, drop
+        blanks and duplicates, keep the original order."""
+        cleaned, seen = [], set()
+        for raw in urls or []:
+            u = str(raw).strip()
+            if not u or u.startswith('#'):
+                continue
+            if not u.startswith(('http://', 'https://')):
+                u = 'https://' + u
+            if urlparse(u).netloc and u not in seen:
+                seen.add(u)
+                cleaned.append(u)
+        return cleaned
+
+    def start_crawl(self, url, user_id=None, session_id=None, url_list=None, headless=False):
+        """Start crawling from the given URL.
+
+        With ``url_list`` the crawl runs in list mode: exactly those URLs
+        are fetched and analysed, links are recorded but never followed,
+        and sitemap discovery is skipped.
+
+        ``headless`` keeps the crawl's data in the database rather than in
+        memory (see __init__). It needs database persistence, so it is
+        ignored without a session_id.
+        """
         if self.is_running:
             return False, "Crawl already in progress"
 
         try:
+            list_urls = None
+            if url_list is not None:
+                list_urls = self.normalize_url_list(url_list)
+                if not list_urls:
+                    return False, "The URL list has no valid URLs"
+                if len(list_urls) > MAX_LIST_URLS:
+                    return False, f"List mode accepts at most {MAX_LIST_URLS} URLs"
+                url = list_urls[0]
+            self.config['list_mode'] = list_urls is not None
+
             # Validate and normalize URL
             if not url.startswith(('http://', 'https://')):
                 url = 'https://' + url
@@ -359,6 +502,7 @@ class WebCrawler:
             parsed = urlparse(url)
             self.base_url = f"{parsed.scheme}://{parsed.netloc}"
             self.base_domain = parsed.netloc
+            self.start_url = normalize_url(url)
 
             # Create database crawl record if session_id provided
             if session_id:
@@ -374,20 +518,23 @@ class WebCrawler:
                     self.db_save_enabled = True
                     print(f"Database persistence enabled for crawl {self.crawl_id}")
 
+            self.headless = bool(headless and session_id and self.crawl_id)
+
             # Initialize components
             self._initialize_components()
 
             # Reset state
             self._reset_state()
 
-            # Add initial URL
-            self.link_manager.add_url(url, 0)
-            self.stats['discovered'] = 1
+            # Seed the queue: the start URL, or the whole list
+            for seed in (list_urls or [url]):
+                self.link_manager.add_url(seed, 0)
+            self.stats['discovered'] = self.link_manager.get_stats()['discovered']
 
-            # Discover sitemaps in the background so the crawl (and the UI)
-            # starts immediately — sitemap probes can take many seconds on
-            # slow sites and used to block this request until they finished
-            if self.config.get('discover_sitemaps', True):
+            # Sitemaps are probed in the background so the crawl
+            # starts at once; slow sites took seconds per probe.
+            # List mode fetches only the list, so it skips them.
+            if self.config.get('discover_sitemaps', True) and not list_urls:
                 self._sitemap_discovery_done = False
                 threading.Thread(target=self._discover_sitemaps_background,
                                  args=(url,), daemon=True).start()
@@ -416,13 +563,66 @@ class WebCrawler:
             requests_per_second = 100.0
 
         self.rate_limiter = RateLimiter(requests_per_second)
-        self.link_manager = LinkManager(self.base_domain, event_log=self.event_log)
+        self.link_manager = LinkManager(self.base_domain, event_log=self.event_log,
+                                        retain=not self.headless)
         self.sitemap_parser = SitemapParser(self.session, self.base_domain, self.config['timeout'])
         self.issue_detector = IssueDetector(self.config.get('issue_exclusion_patterns', []))
+        extractor = CustomExtractor(self.config.get('custom_extractors') or [])
+        for error in extractor.errors:
+            print(f"Custom extraction rule skipped: {error}")
+        self.custom_extractor = extractor if extractor else None
 
         # Initialize JS renderer if needed
         if self.config.get('enable_javascript', False):
             self.js_renderer = JavaScriptRenderer(self.config)
+
+        self.warc_archiver = None
+        self.requisite_archiver = None
+        if self.config.get('archive_warc'):
+            self.warc_archiver = self._create_warc_archiver()
+            self.requisite_archiver = RequisiteArchiver(
+                self.session, self.warc_archiver,
+                fetch_allowed=lambda url: not self.config.get('respect_robots', True) or self._check_robots_txt(url),
+                wait_turn=self.rate_limiter.acquire,
+                timeout=self.config['timeout'],
+                max_bytes=self.config.get('max_file_size') or None,
+            )
+        if self.js_renderer:
+            self.js_renderer.archiver = self.warc_archiver
+
+    def _create_warc_archiver(self):
+        """One archive per crawl, named after its database id when it has one."""
+        if self.crawl_id:
+            path = warc_path_for_crawl(self.crawl_id, ARCHIVES_DIR)
+        else:
+            path = os.path.join(ARCHIVES_DIR, f'crawl-unsaved-{int(time.time())}.warc.gz')
+        return WarcArchiver(path, warcinfo={
+            'software': 'LibreCrawl',
+            'format': 'WARC File Format 1.1',
+            'isPartOf': self.start_url or self.base_url or '',
+        })
+
+    def _archive_requests_response(self, response):
+        """Write a requests response, and each redirect hop before it, to the archive."""
+        if not self.warc_archiver:
+            return
+        try:
+            self.warc_archiver.write_requests_response(response, response.content)
+        except Exception as e:
+            self._stop_archiving(e)
+
+    def _archive_page_requisites(self, soup, page_url):
+        """Archive the stylesheets, scripts, images and fonts the page needs to render."""
+        if not self.warc_archiver:
+            return
+        try:
+            self.requisite_archiver.archive_for_page(soup, page_url)
+        except OSError as e:
+            self._stop_archiving(e)
+
+    def _stop_archiving(self, error):
+        print(f"Web archive disabled for this crawl, writing failed: {error}")
+        self.warc_archiver = None
 
     def _reset_state(self):
         """Reset crawler state"""
@@ -436,8 +636,10 @@ class WebCrawler:
         self.crawl_results.clear()
         self.pages_crawled = 0
         self.event_log.new_epoch()
+        self._issues_taken = 0
         self._head_status_cache.clear()
         self._synthesized_urls.clear()
+        self.sitemap_urls = set()
         self.stats = {
             'discovered': 0,
             'crawled': 0,
@@ -468,12 +670,29 @@ class WebCrawler:
         """Discover sitemaps and add URLs to crawl queue"""
         sitemap_urls = self.sitemap_parser.discover_sitemaps(base_url)
 
+        # Keep the full list (filtered URLs included) for the sitemap audit
+        listed = set()
+        for url in sitemap_urls:
+            try:
+                url = normalize_url(url.strip())
+            except ValueError:
+                continue
+            if url.startswith(('http://', 'https://')):
+                listed.add(url)
+        self.sitemap_urls = listed
+
         added_count = 0
         filtered_count = 0
 
         for url in sitemap_urls:
-            if self._should_crawl_url(url):
-                self.link_manager.add_url(url, 0)
+            # One malformed <loc> must not stop the rest being queued
+            try:
+                allowed = self._should_crawl_url(url)
+                if allowed:
+                    self.link_manager.add_url(url, 0)
+            except ValueError:
+                allowed = False
+            if allowed:
                 added_count += 1
             else:
                 filtered_count += 1
@@ -565,6 +784,7 @@ class WebCrawler:
             self.crawl_id = crawl_id
             self.base_url = crawl_data['base_url']
             self.base_domain = crawl_data['base_domain']
+            self.start_url = normalize_url(self.base_url)
             # Preserve demo keys across config restore
             demo_mode = self.config.get('demo_mode', False)
             demo_limit = self.config.get('demo_memory_limit_bytes', 0)
@@ -573,6 +793,7 @@ class WebCrawler:
                 self.config['demo_mode'] = True
                 self.config['demo_memory_limit_bytes'] = demo_limit
             self.db_save_enabled = True
+            self.headless = False
 
             # Initialize components
             self._initialize_components()
@@ -598,10 +819,20 @@ class WebCrawler:
                     link_key = f"{link['source_url']}|{link['target_url']}"
                     self.link_manager.links_set.add(link_key)
 
-            # Load issues and restore to issue detector
+            # Load issues and restore to issue detector. Issues computed at
+            # the end of a crawl (site-wide analysis, duplicate content) are
+            # recomputed when the resumed crawl finishes, so the ones from
+            # the earlier run are dropped rather than saved a second time.
             loaded_issues = load_crawl_issues(crawl_id)
+            recomputed = RECOMPUTED_AT_FINISH
+            if any(i.get('issue') in recomputed for i in loaded_issues):
+                from src.crawl_db import delete_issues_by_name
+                delete_issues_by_name(crawl_id, recomputed)
+                loaded_issues = [i for i in loaded_issues if i.get('issue') not in recomputed]
             if loaded_issues:
                 self.issue_detector.detected_issues = loaded_issues
+            # Already saved, so never batched again
+            self._issues_taken = len(loaded_issues)
 
             print(f"Loaded {len(self.crawl_results)} URLs, {len(loaded_links)} links, {len(loaded_issues)} issues from database")
 
@@ -618,7 +849,7 @@ class WebCrawler:
 
             # Rebuild the event log so polling clients resync the loaded data
             self.event_log.new_epoch()
-            self.event_log.emit_many('url', self.crawl_results)
+            self.event_log.emit_many('url', [self._client_url_data(u) for u in self.crawl_results])
             self.event_log.emit_many('link', loaded_links)
             self.event_log.emit_many('issue', loaded_issues)
 
@@ -645,8 +876,11 @@ class WebCrawler:
                 print(f"Restored queue: {len(self.link_manager.discovered_urls)} pending, "
                       f"{len(self.link_manager.visited_urls)} visited")
 
-            # If queue is empty (no checkpoint or crawl crashed early), rebuild queue from links
-            if not self.link_manager.discovered_urls:
+            # If queue is empty (no checkpoint or crawl crashed early),
+            # rebuild it from links. List mode never follows links.
+            queue_empty = len(self.link_manager.discovered_urls) == 0
+            spider_mode = not self.config.get('list_mode')
+            if queue_empty and spider_mode:
                 print("Queue is empty - rebuilding from discovered links")
 
                 # Get all URLs from loaded links that haven't been crawled yet
@@ -667,6 +901,14 @@ class WebCrawler:
                     print("No pending URLs found - crawl was already complete")
 
                 self.stats['discovered'] = len(self.link_manager.all_discovered_urls)
+
+            # Re-read the sitemaps for the sitemap audit (and to queue any
+            # listed URL the interrupted run never reached)
+            self.sitemap_urls = set()
+            if self.config.get('discover_sitemaps', True) and not self.config.get('list_mode'):
+                self._sitemap_discovery_done = False
+                threading.Thread(target=self._discover_sitemaps_background,
+                                 args=(self.base_url,), daemon=True).start()
 
             # Update status to running
             set_crawl_status(crawl_id, 'running')
@@ -693,14 +935,17 @@ class WebCrawler:
         Rebuilds the event log under a new epoch, so any polling client
         drops its accumulated state and replays the loaded data.
         """
+        self.crawl_id = crawl.get('id')
         self.base_url = crawl['base_url']
         self.base_domain = crawl['base_domain']
 
         # A freshly created instance has no components yet (they normally
         # initialize on start_crawl) — without them, loaded links/issues
         # would silently vanish
+        self.headless = False
         if not self.link_manager or not self.issue_detector:
             self._initialize_components()
+        self.link_manager.retain = True
 
         with self.results_lock:
             self.crawl_results = urls
@@ -714,6 +959,7 @@ class WebCrawler:
             self.link_manager.links_set.add(f"{link['source_url']}|{link['target_url']}")
 
         self.issue_detector.detected_issues = issues
+        self._issues_taken = len(issues)
 
         # Rebuild per-user memory tracker for loaded data
         self.user_memory.reset()
@@ -726,7 +972,7 @@ class WebCrawler:
             self.user_memory.track_issues(issues)
 
         self.event_log.new_epoch()
-        self.event_log.emit_many('url', urls)
+        self.event_log.emit_many('url', [self._client_url_data(u) for u in urls])
         self.event_log.emit_many('link', links)
         self.event_log.emit_many('issue', issues)
 
@@ -752,7 +998,7 @@ class WebCrawler:
 
         # Backfill link target statuses from crawled URLs. The link manager
         # journals the ones that changed itself, under its own lock.
-        if self.link_manager:
+        if self.link_manager and not self.headless:
             self.link_manager.update_link_statuses(self.crawl_results)
 
         # Update memory stats
@@ -777,6 +1023,7 @@ class WebCrawler:
             # The UI should tell the user to reopen the crawl from history
             # instead of showing an empty result set.
             'results_released': self.results_released,
+            'crawl_id': self.crawl_id
         }
 
     def schedule_release(self, delay_seconds=None):
@@ -856,10 +1103,14 @@ class WebCrawler:
     def get_status(self):
         """Full status snapshot including data arrays (initial load, save, export)"""
         status_data = self.get_status_light()
-        status_data['urls'] = self.crawl_results.copy()
+        status_data['urls'] = [self._client_url_data(u) for u in self.crawl_results]
         status_data['links'] = self.link_manager.all_links.copy() if self.link_manager else []
         status_data['issues'] = self.issue_detector.get_issues() if self.issue_detector else []
         return status_data
+
+    def _client_url_data(self, data):
+        """Strip crawl-only text fields before sending a URL row to the UI."""
+        return {k: v for k, v in data.items() if k not in ('body_text', 'heading_texts')}
 
     def _save_batch_to_db(self, force=False):
         """Save batched data to database"""
@@ -922,9 +1173,13 @@ class WebCrawler:
 
         try:
             # Get discovered URLs from link manager
+            # Spider mode caps the checkpoint (links rebuild the
+            # rest). A list cannot be rebuilt, so keep all of it.
             discovered_urls = []
             if hasattr(self.link_manager, 'discovered_urls'):
-                discovered_urls = list(self.link_manager.discovered_urls)[:1000]  # Limit to prevent huge checkpoints
+                discovered_urls = list(self.link_manager.discovered_urls)
+                if not self.config.get('list_mode'):
+                    discovered_urls = discovered_urls[:1000]
 
             # Get visited URLs
             visited_urls = []
@@ -1027,7 +1282,7 @@ class WebCrawler:
                         if depth > self.config['max_depth']:
                             continue
 
-                        # Submit crawl task immediately - rate limiting happens inside the worker
+                        # Rate limiting happens in _crawl_url_with_requests
                         print(f"Submitting task for: {current_url}")
                         future = executor.submit(self._crawl_url, current_url, depth)
                         active_futures[future] = current_url
@@ -1040,35 +1295,7 @@ class WebCrawler:
                             try:
                                 result = future.result()
                                 if result:
-                                    with self.results_lock:
-                                        self.crawl_results.append(result)
-                                        self.stats['crawled'] += 1
-                                        self.pages_crawled += 1
-                                        self.stats['depth'] = max(self.stats['depth'], result.get('depth', 0))
-                                        print(f"Added URL to results: {result['url']} - Total in results: {len(self.crawl_results)}")
-                                        self.event_log.emit('url', result)
-                                        if self.db_save_enabled:
-                                            self.unsaved_urls.append(result)
-
-                                    # Track per-user memory
-                                    self.user_memory.track_url(result)
-
-                                    # Detect issues
-                                    issues_before = len(self.issue_detector.detected_issues)
-                                    self.issue_detector.detect_issues(result)
-                                    issues_after = len(self.issue_detector.detected_issues)
-
-                                    # Track + batch new issues
-                                    if issues_after > issues_before:
-                                        new_issues = self.issue_detector.detected_issues[issues_before:issues_after]
-                                        self.event_log.emit_many('issue', new_issues)
-                                        self.user_memory.track_issues(new_issues)
-                                        if self.db_save_enabled:
-                                            self.unsaved_issues.extend(new_issues)
-
-                                    if (self.db_save_enabled and
-                                            len(self.unsaved_urls) >= self.batch_save_size):
-                                        self._save_batch_to_db()
+                                    self._accept_result(result)
                             except Exception as e:
                                 print(f"Error in crawl task: {e}")
 
@@ -1113,24 +1340,7 @@ class WebCrawler:
                 self._run_pagespeed_analysis()
                 self.is_running_pagespeed = False
 
-            # Update all linked_from fields before completing
-            self._update_all_linked_from()
-
-            # Run duplication detection on all crawled content
-            if self.issue_detector and self.config.get('enable_duplication_check', True):
-                print("Running duplication detection...")
-                duplication_threshold = self.config.get('duplication_threshold', 0.85)
-                self._detect_duplication_issues(duplication_threshold)
-                print(f"Duplication detection complete. Total issues: {len(self.issue_detector.get_issues())}")
-
-        # Save final data and set appropriate status
-        if self.db_save_enabled and self.crawl_id:
-            self._save_batch_to_db(force=True)
-            from src.crawl_db import set_crawl_status
-            if self._demo_limit_reached:
-                set_crawl_status(self.crawl_id, 'demo_stopped')
-            else:
-                set_crawl_status(self.crawl_id, 'completed')
+        self._finish_crawl()
 
         # Mark crawl as complete
         self.is_running = False
@@ -1150,10 +1360,49 @@ class WebCrawler:
         else:
             return self._crawl_url_with_requests(url, depth)
 
+    def _robots_blocked_result(self, url, depth):
+        """In list mode, a row for a listed URL robots.txt disallows.
+
+        Spider mode filters these before queueing, but a list is seeded
+        directly, so the check happens at fetch time and the URL still
+        gets a row saying why it was skipped.
+        """
+        if self.config.get('list_mode') and self.config.get('respect_robots', True):
+            if self._check_robots_txt(url):
+                return None
+            result = self.seo_extractor.create_empty_result(
+                url, depth, 0, 'Blocked by robots.txt', error_type='blocked_by_robots')
+            result['is_internal'] = self.link_manager.is_internal(url)
+            return result
+        return None
+
+    def _apply_custom_extraction(self, soup, raw_html, result):
+        if self.custom_extractor:
+            result['custom_extraction'] = self.custom_extractor.extract(soup, raw_html)
+
+    def _should_follow_links(self, depth, content_is_internal):
+        """Whether a fetched page may seed the queue.
+
+        Gated on where the content lives: a page that redirected
+        off-domain is external content.
+        """
+        if self.config.get('list_mode') or depth >= self.config['max_depth']:
+            return False
+        return content_is_internal or self.config['crawl_external']
+
     def _crawl_url_with_requests(self, url, depth):
         """Crawl a single URL using traditional HTTP requests"""
+        blocked = self._robots_blocked_result(url, depth)
+        if blocked:
+            return blocked
+
         print(f"Starting crawl of {url}")
         retries = self.config.get('retries', 3)
+
+        # Space out page fetches by the configured delay, as the
+        # JavaScript path does in its submit loop
+        if self.config.get('delay', 0) > 0:
+            self.rate_limiter.acquire()
         start_time = time.time()
 
         try:
@@ -1190,6 +1439,8 @@ class WebCrawler:
                         raise e
                     time.sleep(1)
 
+            self._archive_requests_response(response)
+
             # Determine if URL is internal
             is_internal = self.link_manager.is_internal(url)
 
@@ -1215,6 +1466,8 @@ class WebCrawler:
                 'h2': [],
                 'h3': [],
                 'word_count': 0,
+                'body_text': '',
+                'heading_texts': [],
                 'meta_tags': {},
                 'og_tags': {},
                 'twitter_tags': {},
@@ -1254,9 +1507,26 @@ class WebCrawler:
                 ]
                 result['redirected_to'] = final_url
 
+            # Indexing directives can arrive as a header instead of a meta
+            # tag (requests joins repeated headers with ", ")
+            result['x_robots_tag'] = _header_text(response.headers.get('X-Robots-Tag', ''))
+
+            # With redirects not followed, keep the hop so chains and loops
+            # can be traced through the crawled rows afterwards. A malformed
+            # Location must not turn a fetched page into an error row.
+            if 300 <= response.status_code < 400 and response.headers.get('Location'):
+                try:
+                    result['redirect_target'] = urljoin(
+                        url, _header_text(response.headers['Location']))
+                except ValueError:
+                    result['redirect_target'] = _header_text(response.headers['Location'])
+
             # Only parse HTML content
             if 'text/html' in response.headers.get('content-type', ''):
                 soup = BeautifulSoup(response.content, 'html.parser')
+                # An off-site redirect target is archived, but not its whole asset tree
+                if content_is_internal:
+                    self._archive_page_requisites(soup, final_url)
 
                 # Extract comprehensive data using SEO extractor
                 self.seo_extractor.extract_basic_seo_data(soup, result)
@@ -1269,6 +1539,7 @@ class WebCrawler:
                 self.seo_extractor.extract_link_counts(soup, result, self.base_domain)
                 self.seo_extractor.extract_hreflang(soup, result)
                 self.seo_extractor.extract_schema_org(soup, result)
+                self._apply_custom_extraction(soup, response.content, result)
 
                 # Collect all links (returns only the ones new to this crawl)
                 new_links = self.link_manager.collect_all_links(soup, url, self.crawl_results,
@@ -1283,19 +1554,14 @@ class WebCrawler:
                     if self.db_save_enabled:
                         self.unsaved_links.extend(new_links)
 
-                # Extract links for further crawling. Gate on where the
-                # content actually lives: a page that redirected off-domain
-                # is external content and shouldn't seed the queue unless
-                # external crawling is enabled
-                should_extract = (
-                    (content_is_internal and depth < self.config['max_depth']) or
-                    (self.config['crawl_external'] and depth < self.config['max_depth'])
-                )
-
-                if should_extract:
+                if self._should_follow_links(depth, content_is_internal):
                     self.link_manager.extract_links(soup, url, depth + 1, self._should_crawl_url,
                                                     include_images=self.config.get('crawl_images', False),
                                                     base_url=final_url)
+
+            # Link: <...>; rel="canonical" (any content type, after the HTML
+            # tags so the tag stays first when both are present)
+            _apply_header_canonicals(result, response.headers.get('Link', ''))
 
             # Populate linked_from after all link collection is complete
             result['linked_from'] = self.link_manager.get_source_pages(url)
@@ -1315,7 +1581,9 @@ class WebCrawler:
 
     async def _crawl_url_with_javascript(self, url, depth):
         """Crawl a single URL using JavaScript rendering"""
-        start_time = time.time()
+        blocked = self._robots_blocked_result(url, depth)
+        if blocked:
+            return blocked
 
         try:
             # Render page with JavaScript
@@ -1354,6 +1622,8 @@ class WebCrawler:
                 'h2': [],
                 'h3': [],
                 'word_count': 0,
+                'body_text': '',
+                'heading_texts': [],
                 'meta_tags': {},
                 'og_tags': {},
                 'twitter_tags': {},
@@ -1384,15 +1654,17 @@ class WebCrawler:
                 'hreflang': [],
                 'schema_org': [],
                 'linked_from': [],
-                'javascript_rendered': True
+                'javascript_rendered': True,
+                'x_robots_tag': timing.get('x_robots_tag', '')
             }
 
-            # Record the redirect chain, as the HTTP path does. Previously this
-            # was always empty for JS crawls, so redirect issues never fired.
+            # Real HTTP redirects only (from the request chain); a page.url
+            # changed by client-side routing is not a redirect. Without this the
+            # chain was always empty for JS crawls, so redirect issues never
+            # fired.
             if timing.get('redirects'):
                 result['redirects'] = timing['redirects']
-                if final_url and final_url != url:
-                    result['redirected_to'] = final_url
+                result['redirected_to'] = final_url
 
             # Only parse HTML. A rendered PDF/image has a DOM wrapper full of
             # browser internals, and extracting SEO fields from it produced
@@ -1418,6 +1690,8 @@ class WebCrawler:
             self.seo_extractor.extract_link_counts(soup, result, self.base_domain)
             self.seo_extractor.extract_hreflang(soup, result)
             self.seo_extractor.extract_schema_org(soup, result)
+            self._apply_custom_extraction(soup, html_content, result)
+            _apply_header_canonicals(result, timing.get('link_header', ''))
 
             # Collect all links (returns only the ones new to this crawl)
             new_links = self.link_manager.collect_all_links(soup, url, self.crawl_results,
@@ -1432,14 +1706,7 @@ class WebCrawler:
                 if self.db_save_enabled:
                     self.unsaved_links.extend(new_links)
 
-            # Extract links for further crawling. Gated on
-            # where the content lives, as in the HTTP path.
-            should_extract = (
-                (content_is_internal and depth < self.config['max_depth']) or
-                (self.config['crawl_external'] and depth < self.config['max_depth'])
-            )
-
-            if should_extract:
+            if self._should_follow_links(depth, content_is_internal):
                 self.link_manager.extract_links(soup, url, depth + 1, self._should_crawl_url,
                                                 include_images=self.config.get('crawl_images', False),
                                                 base_url=final_url)
@@ -1507,35 +1774,7 @@ class WebCrawler:
                         try:
                             result = await task
                             if result:
-                                with self.results_lock:
-                                    self.crawl_results.append(result)
-                                    self.stats['crawled'] += 1
-                                    self.pages_crawled += 1
-                                    self.stats['depth'] = max(self.stats['depth'], result.get('depth', 0))
-                                    print(f"Added URL to results (JS): {result['url']} - Total in results: {len(self.crawl_results)}")
-                                    self.event_log.emit('url', result)
-                                    if self.db_save_enabled:
-                                        self.unsaved_urls.append(result)
-
-                                # Track per-user memory
-                                self.user_memory.track_url(result)
-
-                                # Detect issues
-                                issues_before = len(self.issue_detector.detected_issues)
-                                self.issue_detector.detect_issues(result)
-                                issues_after = len(self.issue_detector.detected_issues)
-
-                                # Track + batch new issues
-                                if issues_after > issues_before:
-                                    new_issues = self.issue_detector.detected_issues[issues_before:issues_after]
-                                    self.event_log.emit_many('issue', new_issues)
-                                    self.user_memory.track_issues(new_issues)
-                                    if self.db_save_enabled:
-                                        self.unsaved_issues.extend(new_issues)
-
-                                if (self.db_save_enabled and
-                                        len(self.unsaved_urls) >= self.batch_save_size):
-                                    self._save_batch_to_db()
+                                self._accept_result(result, ' (JS)')
                         except Exception as e:
                             print(f"Error in async crawl task: {e}")
 
@@ -1572,27 +1811,16 @@ class WebCrawler:
             print(f"JavaScript rendering failed: {e}")
 
         finally:
-            if not self._demo_limit_reached:
-                # Update all linked_from fields before completing
-                self._update_all_linked_from()
+            # Upstream's _finish_crawl does the end-of-crawl work: linked_from,
+            # duplication detection, analysis persistence, final save and status.
+            self._finish_crawl()
 
-                # Run duplication detection on all crawled content
-                if self.issue_detector and self.config.get('enable_duplication_check', True):
-                    print("Running duplication detection...")
-                    duplication_threshold = self.config.get('duplication_threshold', 0.85)
-                    self._detect_duplication_issues(duplication_threshold)
-                    print(f"Duplication detection complete. Total issues: {len(self.issue_detector.get_issues())}")
-
-            # Save final data and set appropriate status
-            if self.db_save_enabled and self.crawl_id:
-                self._save_batch_to_db(force=True)
+            # An engine failure must not be reported as a completed crawl. The
+            # subprocess path relies on this status to tell BoostSEO the audit
+            # produced nothing, so set it after _finish_crawl has run.
+            if engine_error and self.db_save_enabled and self.crawl_id:
                 from src.crawl_db import set_crawl_status
-                if self._demo_limit_reached:
-                    set_crawl_status(self.crawl_id, 'demo_stopped')
-                elif engine_error:
-                    set_crawl_status(self.crawl_id, 'failed')
-                else:
-                    set_crawl_status(self.crawl_id, 'completed')
+                set_crawl_status(self.crawl_id, 'failed')
 
             # Clean up
             await self.js_renderer.cleanup()
@@ -1605,19 +1833,117 @@ class WebCrawler:
             else:
                 print(f"Crawl completed. Discovered: {self.stats['discovered']}, Crawled: {self.stats['crawled']}")
 
+    # What a headless crawl keeps of each row: the fields the end-of-crawl
+    # steps read (duplicate detection, crawl analysis, PageSpeed page choice)
+    SLIM_RESULT_FIELDS = frozenset(ANALYSIS_KEYS) | {
+        'url', 'status_code', 'content_type', 'is_internal', 'depth', 'link_check_only',
+        'error', 'error_type', 'redirects', 'robots', 'canonical_url',
+        'title', 'meta_description', 'h1', 'word_count',
+    }
+
+    def _kept_result(self, result):
+        """The record of a row held in crawl_results"""
+        if not self.headless:
+            return result
+        return {key: result[key] for key in self.SLIM_RESULT_FIELDS if key in result}
+
+    def _accept_result(self, result, label=''):
+        """Count a fetched row, detect its issues and batch both for saving"""
+        self._finalize_result(result)
+        with self.results_lock:
+            self.crawl_results.append(self._kept_result(result))
+            self.stats['crawled'] += 1
+            self.pages_crawled += 1
+            self.stats['depth'] = max(self.stats['depth'], result.get('depth', 0))
+            print(f"Added URL to results{label}: {result['url']} - Total in results: {len(self.crawl_results)}")
+            if not self.headless:
+                self.event_log.emit('url', self._client_url_data(result))
+            if self.db_save_enabled:
+                self.unsaved_urls.append(result)
+
+        # Track per-user memory
+        self.user_memory.track_url(result)
+
+        self.issue_detector.detect_issues(result)
+        self._take_new_issues()
+
+        if self.db_save_enabled and len(self.unsaved_urls) >= self.batch_save_size:
+            self._save_batch_to_db()
+
+    def _take_new_issues(self):
+        """Journal, track and batch the issues detected since the last call.
+
+        A headless crawl only batches them, and drops them from the detector
+        once taken; otherwise they stay there for the UI.
+        """
+        detector = self.issue_detector
+        with detector.issues_lock:
+            new_issues = detector.detected_issues[self._issues_taken:]
+            if self.headless:
+                del detector.detected_issues[:]
+                self._issues_taken = 0
+            else:
+                self._issues_taken = len(detector.detected_issues)
+
+        if not new_issues:
+            return
+        if not self.headless:
+            self.event_log.emit_many('issue', new_issues)
+        self.user_memory.track_issues(new_issues)
+        if self.db_save_enabled:
+            self.unsaved_issues.extend(new_issues)
+
+    def _finish_crawl(self):
+        """End-of-crawl steps, then the final save and status"""
+        saving = self.db_save_enabled and self.crawl_id
+        from src.crawl_db import complete_link_statuses, rebuild_linked_from, set_crawl_status
+
+        if not self._demo_limit_reached:
+            # Update all linked_from fields before completing
+            self._update_all_linked_from()
+
+            # Run duplication detection on all crawled content
+            if self.issue_detector and self.config.get('enable_duplication_check', True):
+                print("Running duplication detection...")
+                duplication_threshold = self.config.get('duplication_threshold', 0.85)
+                self._detect_duplication_issues(duplication_threshold)
+                print("Duplication detection complete")
+
+            if self.headless:
+                # The analysis reads a headless crawl's links from the
+                # database, so they must all be saved, with their statuses
+                self._save_batch_to_db(force=True)
+                complete_link_statuses(self.crawl_id)
+
+            self._run_crawl_analysis()
+
+        # Save final data and set appropriate status
+        if saving:
+            self._save_batch_to_db(force=True)
+            if not self._demo_limit_reached:
+                self._persist_analysis()
+            complete_link_statuses(self.crawl_id)
+            if self.headless:
+                rebuild_linked_from(self.crawl_id, self.config.get('crawl_images', False))
+            set_crawl_status(self.crawl_id, 'demo_stopped' if self._demo_limit_reached else 'completed')
+
     def _detect_duplication_issues(self, duplication_threshold):
         """Run duplication detection and journal/track/batch the new issues"""
-        issues_before = len(self.issue_detector.detected_issues)
         self.issue_detector.detect_duplication_issues(self.crawl_results, duplication_threshold)
-        new_issues = self.issue_detector.detected_issues[issues_before:]
-        if new_issues:
-            self.event_log.emit_many('issue', new_issues)
-            self.user_memory.track_issues(new_issues)
-            if self.db_save_enabled:
-                self.unsaved_issues.extend(new_issues)
+        self._take_new_issues()
+
+    def _finalize_result(self, result):
+        """Per-row fields derived from the row itself, set before the row is
+        published. Cheap: a few dict lookups, no parsing."""
+        apply_indexability(result)
+        if self.sitemap_urls:
+            result['in_sitemap'] = result.get('url') in self.sitemap_urls
 
     def _update_all_linked_from(self):
         """Update linked_from field for all crawled URLs based on collected source_pages data"""
+        if self.headless:
+            return  # no source pages are held; rebuilt from the database
+
         print("Updating linked_from data for all URLs...")
         updated = []
 
@@ -1628,8 +1954,64 @@ class WebCrawler:
                 updated.append(result)
 
         if updated:
-            self.event_log.emit_many('url_update', updated)
+            self.event_log.emit_many('url_update', [self._client_url_data(u) for u in updated])
         print(f"Updated linked_from data for {len(updated)} URLs")
+
+    def _run_crawl_analysis(self):
+        """Site-wide checks once the crawl is done (see crawl_analysis).
+
+        Rows are patched in place and journalled as small 'url_patch' events
+        carrying only the changed fields, so the end-of-crawl update costs
+        a few bytes per URL rather than a second copy of every row.
+        """
+        if not self.issue_detector or not self.link_manager:
+            return
+        started = time.time()
+        print("Running crawl analysis...")
+        try:
+            with self.results_lock:
+                rows = list(self.crawl_results)
+            if self.headless:
+                from src.crawl_db import SavedLinks
+                links = SavedLinks(self.crawl_id)
+            else:
+                with self.link_manager.links_lock:
+                    links = list(self.link_manager.all_links)
+
+            analyzer = CrawlAnalyzer(self.issue_detector._should_exclude)
+            patches, issues = analyzer.analyze(
+                rows, links, sitemap_urls=self.sitemap_urls, start_url=self.start_url)
+
+            if patches and not self.headless:
+                self.event_log.emit_many(
+                    'url_patch', [{'url': url, **fields} for url, fields in patches.items()])
+            if issues:
+                with self.issue_detector.issues_lock:
+                    self.issue_detector.detected_issues.extend(issues)
+                self._take_new_issues()
+            print(f"Crawl analysis complete in {time.time() - started:.1f}s: "
+                  f"{len(patches)} rows updated, {len(issues)} issues")
+        except Exception as e:
+            print(f"Crawl analysis failed: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def _persist_analysis(self):
+        """Write the end-of-crawl fields to rows saved earlier in the crawl.
+
+        Runs after the final batch save, as one executemany over the
+        (crawl_id, url) index. linked_from goes with it: rows saved mid-crawl
+        otherwise keep the partial list they had when they were saved.
+        """
+        if not self.db_save_enabled or not self.crawl_id:
+            return
+        try:
+            from src.crawl_db import update_url_analysis
+            with self.results_lock:
+                rows = list(self.crawl_results)
+            update_url_analysis(self.crawl_id, rows, with_linked_from=not self.headless)
+        except Exception as e:
+            print(f"Error saving crawl analysis: {e}")
 
     def _head_check_new_links(self, new_links, result, depth):
         """HEAD-check a page's new image links and uncrawled external links.
@@ -1651,6 +2033,11 @@ class WebCrawler:
                     {'url': l['target_url'], 'status': l['target_status']}
                     for l in broken
                 ]
+
+        # List mode checks the list itself, so outbound links
+        # are recorded but left unprobed
+        if self.config.get('list_mode'):
+            return
 
         if not self.config.get('crawl_external', False):
             external_links = [l for l in new_links
@@ -1714,7 +2101,10 @@ class WebCrawler:
                 link['target_status'] = 0
             self._head_status_cache[url] = link['target_status']
 
-            # Skip synthesis for URLs that will be (or were) crawled for real
+            # Skip synthesis for URLs crawled for real. List mode
+            # keeps its rows to exactly the listed URLs.
+            if self.config.get('list_mode'):
+                return
             if not self._should_crawl_url(url):
                 self._record_head_result(url, link['target_status'], content_type, size, depth,
                                          link_check_only)
@@ -1728,7 +2118,7 @@ class WebCrawler:
 
     def _emit_link_updates(self, links):
         """Journal status changes made to links outside the link manager"""
-        if links:
+        if links and not self.headless:
             self.event_log.emit_many('link_update', links)
 
     def _record_head_result(self, url, status_code, content_type, size, depth,
@@ -1747,11 +2137,13 @@ class WebCrawler:
             result['is_internal'] = self.link_manager.is_internal(url)
             result['linked_from'] = sources
             result['link_check_only'] = link_check_only
-            self.crawl_results.append(result)
+            self._finalize_result(result)
+            self.crawl_results.append(self._kept_result(result))
             self.stats['crawled'] += 1
             # a result counts as discovered (issue #94)
             self.link_manager.mark_discovered(url)
-            self.event_log.emit('url', result)
+            if not self.headless:
+                self.event_log.emit('url', self._client_url_data(result))
             if self.db_save_enabled:
                 self.unsaved_urls.append(result)
 
@@ -1808,6 +2200,17 @@ class WebCrawler:
             parsed = urlparse(url)
             robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
 
+            with self._robots_locks_guard:
+                host_lock = self._robots_locks.setdefault(robots_url, threading.Lock())
+            with host_lock:
+                return self._robots_allows(robots_url, url)
+
+        except Exception:
+            return True
+
+    def _robots_allows(self, robots_url, url):
+        """Fetch (once) and consult robots.txt; caller holds the host lock"""
+        try:
             if robots_url not in self._robots_cache:
                 rp = RobotFileParser()
                 rp.set_url(robots_url)

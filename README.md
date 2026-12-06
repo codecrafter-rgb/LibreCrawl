@@ -2,6 +2,9 @@
 
 A web-based multi-tenant crawler for SEO analysis and website auditing.
 
+<p align="center"><sub>Featured sponsor</sub><br>
+<a href="https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=librecrawl_github_sponsorship"><img src="web/static/images/sponsors/byteful-wide.png" alt="Byteful, ethically sourced proxies. Use code LIBRECRAWL10 for 10% off" width="728"></a></p>
+
 🌐 **Website**: [librecrawl.com](https://librecrawl.com)
 
 **Demo no longer available cause people thought it was a prod environ, it isnt, it was a demo to get a taste before installing**
@@ -10,7 +13,26 @@ A web-based multi-tenant crawler for SEO analysis and website auditing.
 
 **Browse plugins other people have built, or share your own, at the [Plugin Workshop](https://workshop.librecrawl.com)**.
 
-LibreCrawl will ***always*** be free and open source. If it's replacing your $279/year Screaming Frog license, deepcrawl license or sitebulb license, [buy me a coffee](https://www.paypal.com/donate/?business=7H9HFA3385JS8&no_recurring=0&item_name=Continue+the+development+of+LibreCrawl&currency_code=AUD).
+LibreCrawl will ***always*** be free and open source. It's built and maintained by one person, funded by its sponsors, with no paid tier and no investors.
+
+### 💼 Using LibreCrawl at an agency or company?
+
+If LibreCrawl is replacing a $279/year Screaming Frog, Deepcrawl or Sitebulb license for each of your seats, please consider putting some of that budget toward the tool you're actually using. Sponsorship pays for new features, bug fixes and keeping the project alive.
+
+| Tier | Suggested | You get |
+|---|---|---|
+| ☕ Individual | Any amount | My thanks, and a faster LibreCrawl |
+| 🥈 Freelancer / small agency | $10/month | Your name in the Sponsors section below |
+| 🥇 Agency | $25/month | Your logo and link in the Sponsors section below |
+| 🏆 Featured | $50/month | Your logo and a short description at the top of this README, plus a mention in the relevant docs |
+
+**[Become a sponsor on GitHub](https://github.com/sponsors/PhialsBasement)** (monthly or one-time, and companies can pay through their GitHub billing). You can also give through [PayPal](https://www.paypal.com/donate/?business=7H9HFA3385JS8&no_recurring=0&item_name=Continue+the+development+of+LibreCrawl&currency_code=AUD). Need an invoice for your accounts team? [Open an issue](https://github.com/PhialsBasement/LibreCrawl/issues) or contact me through [librecrawl.com](https://librecrawl.com).
+
+### ❤️ Sponsors
+
+**Featured**
+
+- [Byteful](https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=librecrawl_github_sponsorship) supplies ethical residential, mobile, ISP, and datacenter proxies, plus scraping and AI automation tools. Use code `LIBRECRAWL10` for 10% off residential proxies.
 
 ## What it does
 
@@ -27,31 +49,52 @@ LibreCrawl crawls websites and gives you detailed information about pages, links
 - 📈 **PageSpeed Insights integration** - Analyze Core Web Vitals
 - 💾 **Multiple export formats** - CSV, Excel (XLSX), JSON, or XML
 - 🔍 **Issue detection** - Automated SEO issue identification
+- 🧩 **N-gram analysis** - Phrase frequency across body text, headings, titles, and inlink anchor text, with a CSV export
+- 🗄️ **Web archiving** - Save a crawl as a WARC file, with each page's CSS, scripts, images and fonts, and replay it later
 - ⚡ **Real-time crawling progress** with live statistics
 
 ## Getting started
 ### Quick Start (Automatic Installation)
 
-**The easiest way to run LibreCrawl** - just run the startup script and it handles everything:
+**The easiest way to run LibreCrawl.** The start script installs everything else and opens LibreCrawl in your browser. All you need first is **Python 3.11 or newer** (or Docker).
 
-**Windows:**
-```batch
-start-librecrawl.bat
-```
+The first start takes a few minutes, because it downloads LibreCrawl's packages and a Chromium browser (about 200 MB). Later starts are quick. Keep the window open while you use LibreCrawl, and close it (or press `Ctrl+C`) to stop.
 
-**Linux/Mac:**
+#### Windows
+
+1. Install Python from [python.org/downloads](https://www.python.org/downloads/) and run the installer.
+2. Download LibreCrawl: on this page click the green **Code** button, then **Download ZIP**, and unzip it.
+3. Open the unzipped `LibreCrawl-main` folder and double-click **`start-librecrawl.bat`**.
+
+#### Mac
+
+1. Install Python from [python.org/downloads](https://www.python.org/downloads/) (the macOS installer) and click through it.
+2. Download LibreCrawl: on this page click the green **Code** button, then **Download ZIP**. Double-click the ZIP in your Downloads folder to unzip it.
+3. Open **Terminal** (press `Cmd+Space`, type *Terminal*, press Enter).
+4. Type `cd ` (with a space after it), drag the unzipped `LibreCrawl-main` folder into the Terminal window, and press Enter.
+5. Paste these two lines and press Enter:
+   ```bash
+   chmod +x start-librecrawl.sh
+   ./start-librecrawl.sh
+   ```
+
+#### Linux
+
 ```bash
-chmod +x start-librecrawl.sh
+# Ubuntu/Debian: Python and its venv module
+sudo apt install python3 python3-venv git
+
+git clone https://github.com/PhialsBasement/LibreCrawl.git
+cd LibreCrawl
 ./start-librecrawl.sh
 ```
 
-**What it does automatically:**
-1. Checks for Docker - if found, runs LibreCrawl in a container (recommended)
-2. If no Docker, checks for Python - if not found, downloads and installs it (Windows only *temporairly disabled since it causes some bat issues*)
-3. Installs all dependencies automatically (`pip install -r requirements.txt`)
-4. Installs the Moli browser for JavaScript rendering (bundled in Docker)
-5. Starts LibreCrawl in local mode (no authentication)
-6. Opens your browser to `http://localhost:5000`
+**What the start script does:**
+1. If Docker (with Docker Compose) is installed and running, it runs LibreCrawl in a container. If Docker is installed but not running, it tells you to start it.
+2. Otherwise it uses Python 3.11+: it creates its own environment in `.venv` (so your system Python stays untouched), installs LibreCrawl's packages, and installs Moli for JavaScript rendering.
+3. It starts LibreCrawl in local mode (no login) and opens `http://localhost:5000`.
+
+It checks the packages on every start, so updating LibreCrawl also brings in any new ones.
 
 ### Manual Installation
 
@@ -76,7 +119,7 @@ docker compose up -d
 
 # Open browser to http://localhost:5000
 ```
-By default, LibreCrawl runs in local mode for easy personal use. The `.env` file controls this:
+Docker starts in **standard mode** (accounts and login) unless you set `LOCAL_MODE=true`. The start scripts above use local mode. For personal use on your own machine, set this in `.env` to skip accounts entirely:
 
 ```bash
 # .env file
@@ -84,6 +127,8 @@ LOCAL_MODE=true
 HOST_BINDING=127.0.0.1
 REGISTRATION_DISABLED=false
 ```
+
+In standard mode without email (SMTP) set up, **the first account you register becomes the admin** and can log in straight away. Accounts registered after that need approving, see [Managing accounts](#managing-accounts).
 
 For production deployment with user authentication, edit your `.env` file:
 
@@ -111,18 +156,33 @@ ZOHO_REDIRECT_URI=https://your-host/auth/zoho/callback
 See `.env.example` for what each option does.
 
 
+#### Pre-built Docker image
+
+Every release is published to GitHub's container registry, so you can skip the build:
+
+```bash
+docker run -d --name librecrawl --shm-size=2g \
+  -p 127.0.0.1:5000:5000 -v ./data:/app/data \
+  -e LOCAL_MODE=true \
+  ghcr.io/phialsbasement/librecrawl:latest
+```
+
+Use a release tag such as `:v2.72` instead of `:latest` to pin a version. `LOCAL_MODE=true` skips accounts, so only use it with the port bound to `127.0.0.1` as above. For a server, leave it out (standard mode with login) and set `SECRET_KEY`.
+
 #### Option 2: Python
 
-- Python 3.8 or later
+- Python 3.11 or later
 - Modern web browser (Chrome, Firefox, Safari, Edge)
 
 ### Installation
 
 1. Clone or download this repository
 
-2. Install dependencies:
+2. Create a virtual environment and install dependencies (Homebrew and recent Linux Python refuse a system-wide `pip install`):
 ```bash
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+python -m pip install -r requirements.txt
 ```
 
 3. For JavaScript rendering support (optional):
@@ -291,6 +351,25 @@ Check out these example plugins to get started:
 - Perfect for personal use or single-user self-hosting
 - Recommended for local development and testing
 
+### Managing accounts
+
+In standard mode, new accounts are verified by email when SMTP is configured (`SMTP_*` in `.env`). Without SMTP:
+
+- The **first account** registered on the server becomes the **admin** and can log in immediately. If you registered before this existed, just log in: an unverified account claims admin if the server has none yet.
+- Later accounts can't log in until the admin approves them.
+
+There's no admin page yet, so use `manage.py`:
+
+```bash
+python manage.py users                       # list accounts, verified status and tier
+python manage.py approve <username>          # let an account log in (tier "user")
+python manage.py approve <username> --tier extra
+python manage.py set-tier <username> admin   # guest, user, extra or admin
+
+# Docker
+docker compose exec librecrawl python manage.py users
+```
+
 ## Configuration
 
 Click "Settings" to configure:
@@ -304,9 +383,28 @@ Click "Settings" to configure:
 - **Filters**: file types and URL patterns to include/exclude
 - **Export options**: formats and fields to export
 - **Custom CSS**: personalize the UI appearance with custom styles
-- **Issue exclusion**: patterns to exclude from SEO issue detection
+- **Issue exclusion**: patterns to exclude from SEO issue detection. A pattern can be a path (`/admin/*`, `*.json`), a query parameter (`?s=*`), a domain (`what3words.com`, which also covers its subdomains) or a domain and path (`example.com/blog/*`). Excluded URLs raise no issues themselves, and links or images pointing to them aren't reported as broken.
 
 For PageSpeed analysis, add a Google API key in Settings > Requests for higher rate limits (25k/day vs limited).
+
+### Using a proxy
+
+A proxy helps when a site blocks or rate-limits your IP, sits behind a WAF, or shows different content by country. In **Settings > Requests**, tick **Enable Proxy** and enter the proxy URL with its port, including credentials if your provider uses them, e.g. `http://username:password@proxy.example.com:8080`. In standard mode only admin accounts can change this setting. The proxy is used for normal crawling and for JavaScript rendering.
+
+Need proxies? Our featured sponsor [Byteful](https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=librecrawl_github_sponsorship) supplies ethical residential, mobile, ISP, and datacenter proxies. Use code `LIBRECRAWL10` for 10% off residential proxies.
+
+### Saving a crawl as a web archive (WARC)
+
+Tick **Save pages as a web archive (WARC)** in Settings > Crawler before you start a crawl. Every page LibreCrawl fetches is saved in the standard WARC format used by the Internet Archive, together with what it needs to display: stylesheets, scripts, images, fonts (also those loaded from CDNs), and every redirect along the way. Files shared between pages are saved once.
+
+When the crawl is done, click **WARC** next to it in the crawl history to download it, then open the file in [ReplayWeb.page](https://replayweb.page) to browse the site as it was. It's handy for before-and-after snapshots of a site migration, or for keeping a copy of pages that may change or disappear.
+
+- **Normal crawling** saves the HTML plus the files the page references directly and those its stylesheets load.
+- **With JavaScript rendering on**, it saves everything the browser loads, including files that only the page's scripts request. Use this for sites that build their pages in JavaScript.
+- Archives use disk space and make the crawl slower, since every file is downloaded (the crawl delay, proxy, robots.txt and max file size settings all apply). Deleting the crawl deletes its archive.
+- In standard mode, the same accounts that can use JavaScript rendering can turn it on.
+
+Archives are stored in `data/archives/`. The idea came from Suricrasia Online's story [*I Found Evidence Of My House Spinning*](https://suricrasia.online/), framed as "a LibreCrawl archive of the page".
 
 ## Export formats
 

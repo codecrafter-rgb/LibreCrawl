@@ -4,7 +4,19 @@
 
 mkdir -p data
 echo "Checking for Docker..."
-if command -v docker &> /dev/null && command -v docker compose &> /dev/null; then
+if docker compose version &> /dev/null; then
+    if ! docker info &> /dev/null; then
+        echo "Docker is installed but not running."
+        echo "Start Docker (Docker Desktop on Mac), wait until it is running, then run this again."
+        exit 1
+    fi
+
+    # macOS's AirPlay Receiver already listens on 5000
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        export EXTERNAL_PORT="${EXTERNAL_PORT:-5001}"
+    fi
+    URL="http://localhost:${EXTERNAL_PORT:-5000}"
+
     echo "Docker found! Starting LibreCrawl with Docker..."
     docker compose up -d
 
@@ -17,7 +29,7 @@ if command -v docker &> /dev/null && command -v docker compose &> /dev/null; the
         echo ""
         echo "================================================================================"
         echo "LibreCrawl is running!"
-        echo "Opening browser to http://localhost:5000"
+        echo "Opening browser to $URL"
         echo ""
         echo "Press Ctrl+C to stop LibreCrawl and exit"
         echo "DO NOT close this terminal or LibreCrawl will keep running in the background!"
@@ -26,11 +38,11 @@ if command -v docker &> /dev/null && command -v docker compose &> /dev/null; the
 
         # Detect OS and open browser
         if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-            xdg-open http://localhost:5000 2>/dev/null || sensible-browser http://localhost:5000
+            xdg-open "$URL" 2>/dev/null || sensible-browser "$URL"
         elif [[ "$OSTYPE" == "darwin"* ]]; then
-            open http://localhost:5000
+            open "$URL"
         else
-            echo "Please open http://localhost:5000 in your browser"
+            echo "Please open $URL in your browser"
         fi
 
         # Trap Ctrl+C to gracefully shutdown
@@ -48,53 +60,46 @@ if command -v docker &> /dev/null && command -v docker compose &> /dev/null; the
 else
     echo "Docker not found. Checking for Python..."
 
-    # Check for Python 3
-    if ! command -v python3 &> /dev/null; then
-        echo "Python 3 not found! Please install Python 3.11 or later."
+    # Python 3.11+, same as the Docker image
+    if ! command -v python3 &> /dev/null || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+        echo "Python 3.11 or later not found!"
         echo ""
         echo "Installation instructions:"
-        echo "  Ubuntu/Debian: sudo apt install python3 python3-pip"
-        echo "  macOS: brew install python@3.11"
+        echo "  Ubuntu/Debian: sudo apt install python3 python3-venv"
+        echo "  macOS: brew install python"
         echo "  Or download from: https://www.python.org/downloads/"
         exit 1
     fi
 
-    echo "Python found! Installing dependencies..."
-
-    # Check if pip is available
-    if ! command -v pip3 &> /dev/null; then
-        echo "pip not found! Installing pip..."
-        python3 -m ensurepip --default-pip
-    fi
-
-    # Check if Flask is installed
-    if ! python3 -c "import flask" &> /dev/null; then
-        echo "Installing Python packages from requirements.txt..."
-        pip3 install -r requirements.txt
-
-        if [ $? -ne 0 ]; then
-            echo "Failed to install dependencies!"
+    # Own environment: Homebrew and recent Linux Python refuse global pip installs (PEP 668)
+    if [ ! -x .venv/bin/python ]; then
+        echo "Creating a Python environment in .venv..."
+        if ! python3 -m venv .venv; then
+            echo "Could not create the Python environment!"
+            echo "  Ubuntu/Debian: sudo apt install python3-venv"
             exit 1
         fi
-
-        echo "Installing the Moli browser (default JavaScript engine)..."
-        curl --proto '=https' --tlsv1.2 -fsSL \
-            https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh | sh
     fi
 
-    # Run LibreCrawl with Python in local mode
-    echo "Starting LibreCrawl in local mode..."
-    echo "Opening browser to http://localhost:5000"
+    echo "Installing Python packages from requirements.txt..."
+    if ! .venv/bin/python -m pip install --quiet -r requirements.txt; then
+        echo "Failed to install dependencies!"
+        exit 1
+    fi
 
-    # Open browser after 2 seconds (give Flask time to start)
-    (sleep 2 && {
-        if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-            xdg-open http://localhost:5000 2>/dev/null || sensible-browser http://localhost:5000
-        elif [[ "$OSTYPE" == "darwin"* ]]; then
-            open http://localhost:5000
+    # Moli is the JavaScript engine. Chromium is bundled in the Docker image as
+    # a manual escape hatch (LIBRECRAWL_JS_FALLBACK_CHROMIUM=1) but is not
+    # downloaded here: it is ~450MB and never started implicitly.
+    if ! command -v moli &> /dev/null; then
+        echo "Installing the Moli browser (default JavaScript engine)..."
+        if ! curl --proto '=https' --tlsv1.2 -fsSL \
+            https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh | sh; then
+            echo "Failed to install Moli!"
+            exit 1
         fi
-    }) &
+    fi
 
-    # Run main.py with local flag
-    python3 main.py -l
+    # main.py picks the port (5001 on macOS) and opens the browser itself
+    echo "Starting LibreCrawl in local mode..."
+    .venv/bin/python main.py -l
 fi

@@ -43,7 +43,8 @@ import time
 import traceback
 
 
-def _child_main(conn, url, user_id, session_id, config, max_idle_seconds):
+def _child_main(conn, url, user_id, session_id, config, max_idle_seconds,
+                url_list=None, headless=False):
     """Child process entry point: own a WebCrawler and serve status requests.
 
     Runs the crawl, then answers ``status`` / ``light`` / ``stop`` / ``pause``
@@ -58,7 +59,8 @@ def _child_main(conn, url, user_id, session_id, config, max_idle_seconds):
     try:
         crawler = WebCrawler()
         crawler.config.update(config or {})
-        ok, message = crawler.start_crawl(url, user_id=user_id, session_id=session_id)
+        ok, message = crawler.start_crawl(url, user_id=user_id, session_id=session_id,
+                                          url_list=url_list, headless=headless)
         # start_crawl creates the database row before crawling, so crawl_id is
         # available here even though the crawl itself is still running.
         conn.send(('started', ok, message, getattr(crawler, 'crawl_id', None)))
@@ -209,8 +211,9 @@ class CrawlProcessProxy:
     # -- lifecycle ---------------------------------------------------------
 
     def start_crawl(self, url, user_id=None, session_id=None, config=None,
-                    max_idle_seconds=120):
-        self._spawn(url, user_id, session_id, config or {}, max_idle_seconds)
+                    max_idle_seconds=120, url_list=None, headless=False):
+        self._spawn(url, user_id, session_id, config or {}, max_idle_seconds,
+                    url_list=url_list, headless=headless)
         kind, ok, message, crawl_id = self._recv(self._timeout_start)
         if kind == 'error':
             self._reap()
@@ -220,14 +223,16 @@ class CrawlProcessProxy:
         self.is_running = bool(ok)
         return ok, message
 
-    def _spawn(self, url, user_id, session_id, config, max_idle_seconds):
+    def _spawn(self, url, user_id, session_id, config, max_idle_seconds,
+               url_list=None, headless=False):
         # 'spawn' avoids inheriting the parent's threads and open sockets,
         # which fork would duplicate into the child.
         ctx = mp.get_context('spawn')
         parent_conn, child_conn = ctx.Pipe()
         proc = ctx.Process(
             target=_child_main,
-            args=(child_conn, url, user_id, session_id, config, max_idle_seconds),
+            args=(child_conn, url, user_id, session_id, config, max_idle_seconds,
+                  url_list, headless),
             daemon=True,
             name='crawl-worker',
         )
